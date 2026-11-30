@@ -356,6 +356,15 @@ pub struct AppStatus {
     /// `healthy`, `unhealthy`, `starting` or `none` (no health check).
     pub health: Option<String>,
     pub restart_count: Option<u64>,
+    /// Docker's `State.OOMKilled`: the kernel killed the container's last run
+    /// for using more than its memory limit. `None` when docker did not say.
+    /// Docker clears it when the container starts again.
+    pub oom_killed: Option<bool>,
+    /// Exit code of the last run (137 is a kill, e.g. by the OOM killer).
+    pub last_exit_code: Option<i64>,
+    /// The memory limit the container runs with, in MB (`None`: unknown or
+    /// no limit).
+    pub memory_limit_mb: Option<u64>,
     pub started_at: Option<String>,
     pub image: Option<String>,
     pub release_id: Option<String>,
@@ -519,15 +528,29 @@ struct Facts {
     started_at: String,
     image: String,
     release: String,
+    oom_killed: Option<bool>,
+    exit_code: Option<i64>,
+    memory_limit_mb: Option<u64>,
 }
 
 /// Fields only: the container's environment, which can hold secrets, is never
 /// read.
-const INSPECT_FORMAT: &str = "{{.State.Status}}|{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}|{{.RestartCount}}|{{.State.StartedAt}}|{{.Config.Image}}|{{index .Config.Labels \"wcp.node-release\"}}";
+const INSPECT_FORMAT: &str = "{{.State.Status}}|{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}|{{.RestartCount}}|{{.State.StartedAt}}|{{.Config.Image}}|{{index .Config.Labels \"wcp.node-release\"}}|{{.State.OOMKilled}}|{{.State.ExitCode}}|{{.HostConfig.Memory}}";
 
 fn parse_facts(text: &str) -> Option<Facts> {
     let parts: Vec<&str> = text.trim().split('|').collect();
-    let [status, health, restarts, started, image, release] = parts[..] else {
+    let [
+        status,
+        health,
+        restarts,
+        started,
+        image,
+        release,
+        oom,
+        exit_code,
+        memory,
+    ] = parts[..]
+    else {
         return None;
     };
     Some(Facts {
@@ -537,6 +560,18 @@ fn parse_facts(text: &str) -> Option<Facts> {
         started_at: started.to_owned(),
         image: image.to_owned(),
         release: release.to_owned(),
+        // Anything but a plain value (`<no value>`, empty) is unknown.
+        oom_killed: match oom {
+            "true" => Some(true),
+            "false" => Some(false),
+            _ => None,
+        },
+        exit_code: exit_code.parse().ok(),
+        memory_limit_mb: memory
+            .parse::<u64>()
+            .ok()
+            .filter(|b| *b > 0)
+            .map(|b| b / (1024 * 1024)),
     })
 }
 
@@ -1511,6 +1546,9 @@ pub fn status(ctx: &Context<'_>, domain: &Domain) -> Result<AppStatus, Error> {
             state: "absent".into(),
             health: None,
             restart_count: None,
+            oom_killed: None,
+            last_exit_code: None,
+            memory_limit_mb: None,
             started_at: None,
             image: None,
             release_id: None,
@@ -1522,6 +1560,9 @@ pub fn status(ctx: &Context<'_>, domain: &Domain) -> Result<AppStatus, Error> {
             state: facts.status,
             health: Some(facts.health),
             restart_count: Some(facts.restart_count),
+            oom_killed: facts.oom_killed,
+            last_exit_code: facts.exit_code,
+            memory_limit_mb: facts.memory_limit_mb,
             started_at: Some(facts.started_at),
             image: Some(facts.image),
             release_id: (!facts.release.is_empty()).then_some(facts.release),
@@ -1671,7 +1712,7 @@ mod tests {
     }
 
     /// A host with a fake `docker` that keeps container state in files
-    /// (`c-<name>` holds `status|health|restarts|started|image|release`), logs
+    /// (`c-<name>` holds `status|health|restarts|started|image|release|oom|exit|memory`), logs
     /// every call and fails the steps named by `fail-*` marker files; and a
     /// fake `docker compose exec` that answers the ingress probe.
     fn host() -> Host {
@@ -1704,7 +1745,7 @@ mod tests {
         // The ingress container is up.
         fs::write(
             control.join("c-wcp-ingress-1"),
-            "running|none|0|2026-01-01T00:00:00Z|ingress|\n",
+            "running|none|0|2026-01-01T00:00:00Z|ingress||false|0|0\n",
         )
         .unwrap();
         let docker = control.join("docker");
@@ -1733,7 +1774,7 @@ case "$1" in
         health=healthy; [ -f "$C/unhealthy" ] && health=unhealthy
         rel=
         for arg in "$@"; do case "$arg" in wcp.node-release=*) rel="${{arg#wcp.node-release=}}" ;; esac; done
-        echo "running|$health|0|2026-01-02T00:00:00Z|image@sha256:00|$rel" > "$C/c-$name"
+        echo "running|$health|0|2026-01-02T00:00:00Z|image@sha256:00|$rel|false|0|536870912" > "$C/c-$name"
         echo "container-id"; exit 0 ;;
     esac ;;
   rename) mv "$C/c-$2" "$C/c-$3" ;;
@@ -2009,12 +2050,7 @@ exit 0"#,
         let result = rollback_to(&h, ID, ID3).unwrap();
         assert_eq!(result.release_id.to_string(), ID);
         // The live container runs the older release again.
-        assert!(
-            h.container(&name())
-                .unwrap()
-                .trim_end()
-                .ends_with(&format!("|{ID}"))
-        );
+        assert!(h.container(&name()).unwrap().contains(&format!("|{ID}|")));
         assert!(h.container(&format!("{}-previous", name())).is_none());
         // No install ran, and the new request id made no release directory.
         let calls = h.calls()[before..].join("\n");
@@ -2043,12 +2079,7 @@ exit 0"#,
         h.mark("unhealthy");
         assert!(rollback_to(&h, ID, ID3).is_err());
         let _ = fs::remove_file(h.control("unhealthy"));
-        assert!(
-            h.container(&name())
-                .unwrap()
-                .trim_end()
-                .ends_with(&format!("|{ID2}"))
-        );
+        assert!(h.container(&name()).unwrap().contains(&format!("|{ID2}|")));
         let releases = h.state.join(format!("node-app/{DOMAIN}/releases"));
         assert!(
             releases.join(ID).is_dir(),
@@ -2163,7 +2194,7 @@ exit 0"#,
         // one, its release and any route change are gone.
         assert!(h.container(&name()).unwrap().starts_with("running"));
         assert!(
-            h.container(&name()).unwrap().ends_with(&format!("|{ID}\n")),
+            h.container(&name()).unwrap().contains(&format!("|{ID}|")),
             "{:?}",
             h.container(&name())
         );
@@ -2243,6 +2274,45 @@ exit 0"#,
     }
 
     #[test]
+    fn parse_facts_reads_the_oom_state_and_keeps_unknown_unknown() {
+        let base = "exited|none|3|2026-01-02T00:00:00Z|img|rel";
+        let cases = [
+            ("true|137|536870912", Some(true), Some(137), Some(512)),
+            ("false|0|536870912", Some(false), Some(0), Some(512)),
+            ("<no value>|<no value>|<no value>", None, None, None),
+            ("||", None, None, None),
+            ("false|1|0", Some(false), Some(1), None),
+        ];
+        for (tail, oom, code, mem) in cases {
+            let f = parse_facts(&format!("{base}|{tail}")).unwrap();
+            assert_eq!(
+                (f.oom_killed, f.exit_code, f.memory_limit_mb),
+                (oom, code, mem),
+                "{tail}"
+            );
+        }
+        assert!(parse_facts(base).is_none());
+    }
+
+    #[test]
+    fn status_reports_an_oom_kill() {
+        let h = host();
+        let domain = Domain::parse(DOMAIN).unwrap();
+        deploy_with(&h, "", ID, None).unwrap();
+        let name = node_ingress::container_name(&domain);
+        fs::write(
+            h.control(&format!("c-{name}")),
+            "exited|none|2|2026-01-02T00:00:00Z|img|rel|true|137|536870912\n",
+        )
+        .unwrap();
+        let s = h.run(|ctx| status(ctx, &domain)).unwrap();
+        assert_eq!(
+            (s.oom_killed, s.last_exit_code, s.memory_limit_mb),
+            (Some(true), Some(137), Some(512))
+        );
+    }
+
+    #[test]
     fn status_reports_what_docker_says_and_unknown_stays_unknown() {
         let h = host();
         let domain = Domain::parse(DOMAIN).unwrap();
@@ -2257,6 +2327,9 @@ exit 0"#,
         assert_eq!(running.state, "running");
         assert_eq!(running.health.as_deref(), Some("healthy"));
         assert_eq!(running.restart_count, Some(0));
+        assert_eq!(running.oom_killed, Some(false));
+        assert_eq!(running.last_exit_code, Some(0));
+        assert_eq!(running.memory_limit_mb, Some(512));
         assert_eq!(running.release_id.as_deref(), Some(ID));
         assert_eq!(running.route_managed, Some(true));
         // A docker that fails in another way than "no such container" is an
