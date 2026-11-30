@@ -439,6 +439,14 @@ pub struct IdentityResult {
     /// This call created or changed the record.
     pub changed: bool,
     pub completed_at_unix_secs: u64,
+    /// A rename moved the site's PHP code baseline to the new domain.
+    #[serde(default)]
+    pub baseline_moved: bool,
+    /// The moved baseline's stored root was rewritten to the new project
+    /// root. `false` with `baselineMoved` means the next compare reports
+    /// `rootChanged` (the old root was not the record's project root).
+    #[serde(default)]
+    pub baseline_root_rewritten: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -509,6 +517,10 @@ pub enum Error {
     /// The id or port counter is used up.
     Exhausted(&'static str),
     Tool(&'static str, ToolFailure),
+    /// The site's code baseline could not be moved to the new domain; it is
+    /// still under the old one. The identity record already follows the
+    /// rename, so the caller moves it back.
+    Baseline(crate::security_baseline::MoveError),
     PostCommit(serde_json::Value),
     Replayed {
         code: ErrorCode,
@@ -561,6 +573,13 @@ impl Error {
                     ErrorCode::SubprocessFailed
                 },
                 format!("{tool} failed"),
+            ),
+            Self::Baseline(error) => (
+                match error {
+                    crate::security_baseline::MoveError::Conflict(_) => ErrorCode::Conflict,
+                    _ => ErrorCode::Internal,
+                },
+                error.message().into(),
             ),
             Self::Replayed { code, message } => (*code, message.clone()),
             Self::Io(_) | Self::Preflight(_) | Self::PostCommit(_) => {
@@ -897,6 +916,8 @@ fn result_of(
         user_created,
         changed,
         completed_at_unix_secs: unix_now_secs(),
+        baseline_moved: false,
+        baseline_root_rewritten: false,
     }
 }
 
@@ -1116,8 +1137,10 @@ pub fn rename(
         |_| {
             let runtime = ManagedRoot::open(ctx.runtime_root).map_err(Error::Io)?;
             let existing = read_record(&runtime, &req.runtime_id, &req.to_domain)?;
+            let old_project_root: String;
             let record = match read_record(&runtime, &req.runtime_id, &req.from_domain)? {
                 Some(mut moved) => {
+                    old_project_root = moved.settings.project_root.clone();
                     moved.settings.root = req.root.clone();
                     moved.settings.project_root = req.project_root.clone();
                     if req.from_domain != req.to_domain
@@ -1148,13 +1171,25 @@ pub fn rename(
             if req.from_domain != req.to_domain {
                 remove_record(&runtime, &req.runtime_id, &req.from_domain)?;
             }
-            Ok(result_of(
-                &req.runtime_id,
+            // Last: this is the one step that can fail on its own, and then
+            // the baseline is still complete under the old domain. The caller
+            // rolls the record back, which finds nothing more to move.
+            let baseline = crate::security_baseline::move_baseline(
+                ctx.engine_state,
+                &req.from_domain,
                 &req.to_domain,
-                &record,
-                false,
-                true,
-            ))
+                Some(crate::security_baseline::RootMove {
+                    old_project_root: &old_project_root,
+                    new_project_root: &req.project_root,
+                }),
+            )
+            .map_err(Error::Baseline)?;
+            let mut result = result_of(&req.runtime_id, &req.to_domain, &record, false, true);
+            if let crate::security_baseline::MoveOutcome::Moved { root_rewritten, .. } = baseline {
+                result.baseline_moved = true;
+                result.baseline_root_rewritten = root_rewritten;
+            }
+            Ok(result)
         },
     )
 }
@@ -1865,6 +1900,131 @@ mod tests {
             .unwrap_err(),
             Error::RecordMissing
         ));
+    }
+
+    /// A baseline of `domain` with one accepted generation whose root is the
+    /// site's (real) directory.
+    fn baseline_of(fixture: &Fixture, domain: &str) {
+        use crate::security_baseline as baseline;
+        let dir = fixture.content.as_path().join(domain).join("public");
+        fs::create_dir_all(&dir).unwrap();
+        let root = dir.canonicalize().unwrap().to_str().unwrap().to_owned();
+        let site = fixture
+            ._dir
+            .path()
+            .join("state")
+            .join("security-baselines")
+            .join(domain);
+        fs::create_dir_all(&site).unwrap();
+        let generation = serde_json::json!({
+            "schemaVersion": baseline::SCHEMA_VERSION, "site": domain, "subsite": null,
+            "kind": "wordpress", "root": root, "generation": 1, "createdAtUnixSecs": 1,
+            "algorithm": baseline::ALGORITHM, "scope": "s",
+            "limits": {"maxFiles": 1, "maxBytes": 1, "timeoutSecs": 1},
+            "fileCount": 0, "bytesRead": 0, "complete": true, "incompleteReason": null,
+            "incompletePath": null, "digest": "d", "files": [],
+        });
+        fs::write(site.join("gen-000001.json"), generation.to_string()).unwrap();
+        fs::write(
+            site.join("index.json"),
+            serde_json::json!({"schemaVersion": baseline::SCHEMA_VERSION, "nextGeneration": 2,
+                "accepted": 1, "candidate": null, "acceptedAtUnixSecs": 5, "generations": [1]})
+            .to_string(),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn rename_moves_the_code_baseline_with_the_record() {
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let fixture = Fixture::new();
+        baseline_of(&fixture, "a.test");
+        fixture.allocate("fp1-php83", "a.test", ID).unwrap();
+        // The site directory follows the rename before the record does.
+        fs::create_dir_all(fixture.content.as_path().join("b.test/public")).unwrap();
+        let request = |from: &str, to: &str, id: &str| {
+            RenameRequest::parse(
+                "fp1-php83",
+                from,
+                to,
+                &fixture.root(to),
+                &fixture.root(to),
+                std::slice::from_ref(&fixture.content),
+                id,
+                None,
+            )
+            .unwrap()
+        };
+        let moved = rename(
+            &fixture.ctx(),
+            &request("a.test", "b.test", ID2),
+            &CancellationToken::default(),
+        )
+        .unwrap();
+        assert!(moved.baseline_moved && moved.baseline_root_rewritten);
+        let base = fixture._dir.path().join("state").join("security-baselines");
+        assert!(!base.join("a.test").exists());
+        let generation = fs::read_to_string(base.join("b.test/gen-000001.json")).unwrap();
+        assert!(generation.contains("\"site\":\"b.test\""));
+        assert!(
+            generation.contains(
+                fixture
+                    .content
+                    .as_path()
+                    .join("b.test/public")
+                    .canonicalize()
+                    .unwrap()
+                    .to_str()
+                    .unwrap()
+            )
+        );
+    }
+
+    #[test]
+    fn a_failed_baseline_move_is_reported_and_the_baseline_stays_put() {
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let fixture = Fixture::new();
+        baseline_of(&fixture, "a.test");
+        fixture.allocate("fp1-php83", "a.test", ID).unwrap();
+        fs::create_dir_all(fixture.content.as_path().join("b.test/public")).unwrap();
+        let base = fixture._dir.path().join("state").join("security-baselines");
+        fs::write(base.join("a.test/gen-000001.json"), "broken").unwrap();
+        let request = |from: &str, to: &str, id: &str| {
+            RenameRequest::parse(
+                "fp1-php83",
+                from,
+                to,
+                &fixture.root(to),
+                &fixture.root(to),
+                std::slice::from_ref(&fixture.content),
+                id,
+                None,
+            )
+            .unwrap()
+        };
+        let error = rename(
+            &fixture.ctx(),
+            &request("a.test", "b.test", ID2),
+            &CancellationToken::default(),
+        )
+        .unwrap_err();
+        assert!(matches!(error, Error::Baseline(_)), "{error:?}");
+        assert!(!base.join("b.test").exists());
+        assert_eq!(
+            fs::read_to_string(base.join("a.test/gen-000001.json")).unwrap(),
+            "broken"
+        );
+        // The caller's rollback (the record back to the old domain) succeeds and
+        // moves nothing.
+        let back = rename(
+            &fixture.ctx(),
+            &request("b.test", "a.test", ID3),
+            &CancellationToken::default(),
+        )
+        .unwrap();
+        assert!(!back.baseline_moved);
+        assert!(fixture.record_path("fp1-php83", "a.test").exists());
+        assert!(base.join("a.test").exists());
     }
 
     #[test]

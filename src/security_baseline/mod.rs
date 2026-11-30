@@ -13,6 +13,9 @@
 //!   Every write is a temporary name plus `rename`. A generation file that
 //!   the index does not name (an interrupted capture) is swept by the next
 //!   mutation.
+//! * A site rename moves the whole directory to the new domain ([`move_baseline`],
+//!   called by `site.renameIdentity`): staged beside it, renamed into place,
+//!   the old one retired; a failed move leaves the old baseline as it was.
 //! * Capture only ever writes a *candidate*; it never replaces the accepted
 //!   generation. Accept is explicit (generation + digest), re-scans under the
 //!   project lock and refuses when the code no longer matches the candidate.
@@ -22,8 +25,11 @@
 //!   as such and can never be accepted.
 
 mod ops;
+mod relocate;
 pub mod scan;
 mod store;
+
+pub use relocate::{MoveError, MoveOutcome, RootMove, move_baseline};
 
 pub use ops::{
     Context, Error, Op, PruneMode, Request, RequestError, accept, capture, compare, prune,

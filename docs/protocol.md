@@ -1352,6 +1352,17 @@ write failed. A successful update does not accept anything: the next compare
 shows the difference until a new candidate is reviewed and accepted. Server-local
 storage is not external evidence of host integrity.
 
+A site rename keeps the baseline: `site.renameIdentity` (after the record has
+moved) moves `security-baselines/<old>/` to the new domain. The copy is staged
+beside it as `.moving-<new>` with every generation's `site` and `root`
+rewritten (the root only when it is the record's old project root or below it),
+renamed into place, and the old directory is retired with a second `rename` and
+deleted. Nothing is overwritten (`conflict` when the new domain already has a
+baseline) and an unreadable baseline fails the operation with the old one left
+as it was; the result carries `baselineMoved` and `baselineRootRewritten`
+(`false` with `baselineMoved` means the next compare says `rootChanged`). A
+site without a baseline moves nothing, and a repeat finds nothing to move.
+
 ## `joomla.clearCache`
 
 `joomla clear-cache` takes a root-owned JSON request `{projectRoot}`; unknown
