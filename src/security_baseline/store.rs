@@ -9,12 +9,12 @@ use sha2::{Digest, Sha256};
 use super::SCHEMA_VERSION;
 use crate::{filesystem::ManagedRoot, site::SiteRelativePath};
 
-const ROOT_DIR: &str = "security-baselines";
+pub(super) const ROOT_DIR: &str = "security-baselines";
 const INDEX: &str = "index.json";
 /// Upper bound for one generation file read back (50 000 paths + hashes with headroom).
 const MAX_GENERATION_BYTES: u64 = 64 * 1024 * 1024;
 
-fn rel(path: impl AsRef<std::path::Path>) -> SiteRelativePath {
+pub(super) fn rel(path: impl AsRef<std::path::Path>) -> SiteRelativePath {
     SiteRelativePath::parse(path).expect("baseline store paths are fixed and valid")
 }
 
