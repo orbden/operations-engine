@@ -142,6 +142,15 @@ impl Backend for Fake {
         })
     }
 
+    fn carry_site_settings(
+        &self,
+        _: &RuntimeId,
+        _: &RuntimeId,
+        _: &Domain,
+    ) -> Result<(), StepError> {
+        self.step("carry")
+    }
+
     fn write_service(&self, _: &RuntimeId, _: &Domain, _: &Identity) -> Result<(), StepError> {
         self.step("write_service")?;
         self.world.borrow_mut().new_service = true;
@@ -295,6 +304,7 @@ fn a_migration_moves_the_route_and_cleans_the_old_pool() {
         fake.log(),
         [
             "allocate",
+            "carry",
             "write_service",
             "exec",
             "probe:runtime-php84",
@@ -316,7 +326,13 @@ fn a_migration_moves_the_route_and_cleans_the_old_pool() {
 
 #[test]
 fn a_failure_before_the_cutover_leaves_the_site_exactly_as_it_was() {
-    for failing in ["allocate", "write_service", "exec", "probe:runtime-php84"] {
+    for failing in [
+        "allocate",
+        "carry",
+        "write_service",
+        "exec",
+        "probe:runtime-php84",
+    ] {
         let fx = Fx::new();
         let fake = Fake::new(RouteKind::Live);
         fake.fail(failing);

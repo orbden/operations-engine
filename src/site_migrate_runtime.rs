@@ -234,6 +234,18 @@ pub trait Backend {
         domain: &Domain,
         from: &Identity,
     ) -> Result<Identity, StepError>;
+    /// Copies the site's own PHP settings and application profile
+    /// (`site-php.ini`, `app-php.ini`) from the pool it leaves into the target
+    /// pool's service directory, before `write_service` registers the service,
+    /// so the process starts on them. Nothing to carry is not an error.
+    fn carry_site_settings(
+        &self,
+        _from: &RuntimeId,
+        _to: &RuntimeId,
+        _domain: &Domain,
+    ) -> Result<(), StepError> {
+        Ok(())
+    }
     /// `stack.writeSiteService`.
     fn write_service(
         &self,
@@ -747,6 +759,7 @@ fn run(
         }
         journal.target.service = true;
         store.save(&journal)?;
+        backend.carry_site_settings(&from, &req.target, domain)?;
         backend.write_service(&req.target, domain, &target_identity)?;
         journal.target.exec_config = true;
         store.save(&journal)?;

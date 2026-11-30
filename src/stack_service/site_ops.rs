@@ -138,44 +138,69 @@ pub fn set_site_app_profile(
         req.request_id,
         req.idempotency_key.as_ref(),
         || {
-            let root = ManagedRoot::open(ctx.site_services_root).map_err(Error::Io)?;
-            let caddy_rel = service_rel(&req.runtime_id, &req.domain, "Caddyfile");
-            let ini_rel = service_rel(&req.runtime_id, &req.domain, APP_INI_FILE);
-            if read_optional(&root, &caddy_rel)?.is_none() {
-                return Err(Error::SiteConfigMissing);
-            }
-            let prior = read_optional(&root, &ini_rel)?;
-            let new = req.profile.map(site_app_ini);
-            if prior.as_deref() == new.as_deref().map(str::as_bytes) {
-                // Already as asked: no write, no restart.
-                return Ok(site_result(&req.runtime_id, &req.domain));
-            }
-            let put = |bytes: Option<&[u8]>| -> io::Result<()> {
-                match bytes {
-                    Some(bytes) => root.write_atomic(&ini_rel, bytes),
-                    None => match root.remove_file(&ini_rel) {
-                        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
-                        _ => Ok(()),
-                    },
-                }
-            };
-            put(new.as_deref().map(str::as_bytes)).map_err(Error::Io)?;
-            let cdir = container_dir(&req.domain);
-            let outcome = restart_service(ctx, &req.runtime_id, &cdir, cancel)
-                .and_then(|()| site_probe(ctx, &req.runtime_id, req.port, cancel));
-            match outcome {
-                Ok(()) => Ok(site_result(&req.runtime_id, &req.domain)),
-                Err(_down) => {
-                    if put(prior.as_deref()).is_err()
-                        || restart_service(ctx, &req.runtime_id, &cdir, cancel).is_err()
-                    {
-                        return Err(Error::SiteRecoveryFailed);
-                    }
-                    Err(Error::SiteRolledBack)
-                }
-            }
+            set_site_ini_file(
+                ctx,
+                &req.runtime_id,
+                &req.domain,
+                req.port,
+                APP_INI_FILE,
+                req.profile.map(site_app_ini),
+                cancel,
+            )
         },
     )
+}
+
+/// Writes (or removes, for `None`) one `*.ini` of a site's service
+/// directory, restarts the site's child and probes it; a probe that fails
+/// puts the previous file (or its absence) back and restarts on it. The
+/// shared body of `stack.setSiteAppProfile` and `stack.setSitePhpIni`. The
+/// caller holds the stack lock. Writing what is already there changes and
+/// restarts nothing.
+pub(super) fn set_site_ini_file(
+    ctx: &Context<'_>,
+    runtime_id: &RuntimeId,
+    domain: &Domain,
+    port: u16,
+    file: &str,
+    new: Option<String>,
+    cancel: &CancellationToken,
+) -> Result<SiteServiceResult, Error> {
+    let root = ManagedRoot::open(ctx.site_services_root).map_err(Error::Io)?;
+    let caddy_rel = service_rel(runtime_id, domain, "Caddyfile");
+    let ini_rel = service_rel(runtime_id, domain, file);
+    if read_optional(&root, &caddy_rel)?.is_none() {
+        return Err(Error::SiteConfigMissing);
+    }
+    let prior = read_optional(&root, &ini_rel)?;
+    if prior.as_deref() == new.as_deref().map(str::as_bytes) {
+        // Already as asked: no write, no restart.
+        return Ok(site_result(runtime_id, domain));
+    }
+    let put = |bytes: Option<&[u8]>| -> io::Result<()> {
+        match bytes {
+            Some(bytes) => root.write_atomic(&ini_rel, bytes),
+            None => match root.remove_file(&ini_rel) {
+                Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+                _ => Ok(()),
+            },
+        }
+    };
+    put(new.as_deref().map(str::as_bytes)).map_err(Error::Io)?;
+    let cdir = container_dir(domain);
+    let outcome = restart_service(ctx, runtime_id, &cdir, cancel)
+        .and_then(|()| site_probe(ctx, runtime_id, port, cancel));
+    match outcome {
+        Ok(()) => Ok(site_result(runtime_id, domain)),
+        Err(_down) => {
+            if put(prior.as_deref()).is_err()
+                || restart_service(ctx, runtime_id, &cdir, cancel).is_err()
+            {
+                return Err(Error::SiteRecoveryFailed);
+            }
+            Err(Error::SiteRolledBack)
+        }
+    }
 }
 
 /// What `activate_locked` swaps in. Borrowed from either

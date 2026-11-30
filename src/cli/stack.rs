@@ -320,6 +320,36 @@ pub enum StackCommand {
         #[arg(long = "idempotency-key")]
         idempotency_key: Option<String>,
     },
+    /// Write or take out (no `--setting`) a site's `site-php.ini`: its own PHP
+    /// settings, read by FrankenPHP after the application profile, so they
+    /// win. Only the allowed directives (memory_limit, upload_max_filesize,
+    /// post_max_size, max_execution_time, max_input_time, max_input_vars) are
+    /// accepted. Restarts the site process and probes it, restoring the
+    /// previous state if it never answers. Under the shared stack lock.
+    SetSitePhpIni {
+        #[arg(long = "runtime-id")]
+        runtime_id: String,
+        #[arg(long = "domain")]
+        domain: String,
+        #[arg(long = "port")]
+        port: u16,
+        /// `name=value`, repeated.
+        #[arg(long = "setting")]
+        settings: Vec<String>,
+        #[arg(long = "request-id")]
+        request_id: String,
+        #[arg(long = "idempotency-key")]
+        idempotency_key: Option<String>,
+    },
+    /// Read what a site's service directory sets for PHP: the owner's
+    /// settings (`site-php.ini`) and whether an application profile
+    /// (`app-php.ini`) is present. Read only.
+    ReadSitePhpIni {
+        #[arg(long = "runtime-id")]
+        runtime_id: String,
+        #[arg(long = "domain")]
+        domain: String,
+    },
     /// Run one fixed probe (`applicationToken`, `opcacheStatus` or
     /// `opcacheReset`) against a site through its runtime pool: a short-lived
     /// PHP file in the site's webroot is fetched with `curl` and removed.
@@ -382,6 +412,8 @@ impl StackCommand {
             Self::WriteSiteService { .. } => "stack.writeSiteService",
             Self::ActivateSiteConfig { .. } => "stack.activateSiteConfig",
             Self::SetSiteAppProfile { .. } => "stack.setSiteAppProfile",
+            Self::SetSitePhpIni { .. } => "stack.setSitePhpIni",
+            Self::ReadSitePhpIni { .. } => "stack.readSitePhpIni",
             Self::RemoveSiteService { .. } => "stack.removeSiteService",
             Self::ProbeSite { .. } => "site.probe",
             Self::SetErrorPages { .. } => "site.setErrorPages",

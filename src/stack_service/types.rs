@@ -45,6 +45,7 @@ pub enum RequestError {
     InvalidRoot,
     InvalidProjectRoot,
     InvalidAppProfile,
+    InvalidPhpSetting,
 }
 
 impl RequestError {
@@ -67,6 +68,9 @@ impl RequestError {
                 "root must be a plain absolute path under a content root, without spaces or dot segments"
             }
             Self::InvalidAppProfile => "profile must be nextcloud or none",
+            Self::InvalidPhpSetting => {
+                "setting must be name=value with a name and value from the allowed PHP settings, each name once"
+            }
             Self::InvalidProjectRoot => {
                 "project-root must be a plain absolute path under a content root that is the root or contains it"
             }
