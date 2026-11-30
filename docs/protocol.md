@@ -1510,7 +1510,12 @@ publishes nothing. A route written by an earlier engine (proxy only, or only
 `true` for it until the next deploy replaces it.
 
 `node app-status --domain <domain>` is read-only: `{domain, state, health,
-restartCount, startedAt, image, releaseId, routeManaged, releases}`; `releases`
+restartCount, oomKilled, lastExitCode, memoryLimitMb, startedAt, image,
+releaseId, routeManaged, releases}`; `oomKilled` is docker's `State.OOMKilled`
+(the kernel killed the last run for exceeding the memory limit; docker clears it
+when the container starts again, so `restartCount` shows a later restart),
+`lastExitCode` is the last exit code (137 is a kill) and `memoryLimitMb` the
+limit in MB; `releases`
 lists the kept release ids, newest first (the engine keeps the live one and the
 one before it), and is `null` when the directory cannot be read. `state` is the
 container state or `absent`; a value the engine could not read is `null`, and a
