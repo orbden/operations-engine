@@ -260,6 +260,17 @@ impl Backend for HostBackend<'_> {
         })
     }
 
+    fn carry_site_settings(
+        &self,
+        from: &RuntimeId,
+        to: &RuntimeId,
+        domain: &Domain,
+    ) -> Result<(), StepError> {
+        stack_step(stack_service::carry_site_ini_files(
+            self.stack, from, to, domain,
+        ))
+    }
+
     fn write_service(
         &self,
         runtime: &RuntimeId,

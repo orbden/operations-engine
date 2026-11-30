@@ -143,6 +143,24 @@ pub fn run(command: StackCommand) -> Result<Response, ResponseBuildError> {
             &request_id,
             idempotency_key.as_deref(),
         ),
+        StackCommand::SetSitePhpIni {
+            runtime_id,
+            domain,
+            port,
+            settings,
+            request_id,
+            idempotency_key,
+        } => set_site_php_ini(
+            &runtime_id,
+            &domain,
+            port,
+            &settings,
+            &request_id,
+            idempotency_key.as_deref(),
+        ),
+        StackCommand::ReadSitePhpIni { runtime_id, domain } => {
+            read_site_php_ini(&runtime_id, &domain)
+        }
         StackCommand::ProbeSite {
             kind,
             service,
@@ -445,6 +463,60 @@ fn set_site_app_profile(
     };
     run_service_operation(SET_SITE_APP_PROFILE_OPERATION, |ctx, cancel| {
         set_site_app_profile(ctx, &request, cancel)
+    })
+}
+
+fn set_site_php_ini(
+    runtime_id: &str,
+    domain: &str,
+    port: u16,
+    settings: &[String],
+    request_id: &str,
+    idempotency_key: Option<&str>,
+) -> Result<Response, ResponseBuildError> {
+    use crate::stack_service::{
+        SET_SITE_PHP_INI_OPERATION, SetSitePhpIniRequest, set_site_php_ini,
+    };
+
+    let request = match SetSitePhpIniRequest::parse(
+        runtime_id,
+        domain,
+        port,
+        settings,
+        request_id,
+        idempotency_key,
+    ) {
+        Ok(request) => request,
+        Err(error) => {
+            return Ok(Response::failure(
+                SET_SITE_PHP_INI_OPERATION,
+                ErrorCode::InvalidInput,
+                error.message(),
+            ));
+        }
+    };
+    run_service_operation(SET_SITE_PHP_INI_OPERATION, |ctx, cancel| {
+        set_site_php_ini(ctx, &request, cancel)
+    })
+}
+
+fn read_site_php_ini(runtime_id: &str, domain: &str) -> Result<Response, ResponseBuildError> {
+    use crate::stack_service::{
+        READ_SITE_PHP_INI_OPERATION, ReadSitePhpIniRequest, read_site_php_ini,
+    };
+
+    let request = match ReadSitePhpIniRequest::parse(runtime_id, domain) {
+        Ok(request) => request,
+        Err(error) => {
+            return Ok(Response::failure(
+                READ_SITE_PHP_INI_OPERATION,
+                ErrorCode::InvalidInput,
+                error.message(),
+            ));
+        }
+    };
+    run_service_operation(READ_SITE_PHP_INI_OPERATION, |ctx, _cancel| {
+        read_site_php_ini(ctx, &request)
     })
 }
 

@@ -46,6 +46,7 @@ mod runtime;
 mod site_config;
 mod site_helpers;
 mod site_ops;
+mod site_php_ini;
 mod types;
 
 pub use self::consts::*;
@@ -55,6 +56,7 @@ use self::runtime::*;
 pub use self::site_config::*;
 use self::site_helpers::*;
 pub use self::site_ops::*;
+pub use self::site_php_ini::*;
 pub use self::types::*;
 
 #[cfg(all(test, unix))]

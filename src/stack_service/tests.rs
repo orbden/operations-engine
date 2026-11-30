@@ -1639,3 +1639,397 @@ fn the_run_script_scans_the_directory_that_holds_the_app_ini() {
         "PHP_INI_SCAN_DIR=\"/usr/local/etc/php/conf.d:/etc/wcp/site-services/example.test\""
     ));
 }
+
+fn ini_req(settings: &[&str], id: &str) -> SetSitePhpIniRequest {
+    let settings: Vec<String> = settings.iter().map(|s| (*s).to_owned()).collect();
+    SetSitePhpIniRequest::parse("fp1-php83", "example.test", 9000, &settings, id, None).unwrap()
+}
+
+fn site_ini_path(fixture: &Fixture) -> PathBuf {
+    fixture
+        .site_services_root
+        .as_path()
+        .join("fp1-php83/example.test")
+        .join(SITE_INI_FILE)
+}
+
+fn restart_count(f: &Fixture) -> usize {
+    f.calls().iter().filter(|c| c.contains("s6-svc -r")).count()
+}
+
+fn fixture_with_service() -> Fixture {
+    let fixture = Fixture::new(0);
+    write_site_service(
+        &fixture.ctx(),
+        &write_req(ID, None),
+        &CancellationToken::default(),
+    )
+    .unwrap();
+    fs::write(&fixture.calls, "").unwrap();
+    fixture
+}
+
+#[test]
+fn php_settings_accept_and_refuse_by_table() {
+    let accepted = [
+        ("memory_limit", "128M"),
+        ("memory_limit", "512m"),
+        ("memory_limit", "2G"),
+        ("memory_limit", "-1"),
+        ("memory_limit", "262144"),
+        ("memory_limit", "1K"),
+        ("upload_max_filesize", "64M"),
+        ("upload_max_filesize", "999999G"),
+        ("post_max_size", "0"),
+        ("post_max_size", "16G"),
+        ("max_execution_time", "0"),
+        ("max_execution_time", "86400"),
+        ("max_execution_time", "120"),
+        ("max_input_time", "-1"),
+        ("max_input_time", "0"),
+        ("max_input_time", "3600"),
+        ("max_input_vars", "1"),
+        ("max_input_vars", "5000"),
+        ("max_input_vars", "1000000"),
+    ];
+    for (name, value) in accepted {
+        assert!(php_setting_is_valid(name, value), "{name}={value}");
+    }
+    let refused = [
+        ("memory_limit", ""),
+        ("memory_limit", "0"),
+        ("memory_limit", "-2"),
+        ("memory_limit", "0M"),
+        ("memory_limit", "064M"),
+        ("memory_limit", "M"),
+        ("memory_limit", "1000000M"),
+        ("memory_limit", "64MB"),
+        ("memory_limit", "64 M"),
+        ("memory_limit", "64M\n"),
+        ("memory_limit", "64M\nopen_basedir=/"),
+        ("memory_limit", "1.5G"),
+        ("memory_limit", "+5M"),
+        ("memory_limit", "0x10"),
+        ("upload_max_filesize", "0"),
+        ("upload_max_filesize", "-1"),
+        ("post_max_size", "-1"),
+        ("max_execution_time", "-1"),
+        ("max_execution_time", "86401"),
+        ("max_execution_time", "01"),
+        ("max_execution_time", "-0"),
+        ("max_execution_time", "12M"),
+        ("max_execution_time", ""),
+        ("max_input_time", "-2"),
+        ("max_input_time", "86401"),
+        ("max_input_vars", "0"),
+        ("max_input_vars", "1000001"),
+        ("max_input_vars", "-1"),
+        ("open_basedir", "/"),
+        ("disable_functions", ""),
+        ("auto_prepend_file", "/x.php"),
+        ("Memory_Limit", "64M"),
+        ("memory_limit ", "64M"),
+        ("", "64M"),
+    ];
+    for (name, value) in refused {
+        assert!(!php_setting_is_valid(name, value), "{name}={value:?}");
+    }
+}
+
+#[test]
+fn a_php_ini_request_refuses_what_is_not_name_value_once() {
+    let parse = |settings: &[&str]| {
+        let settings: Vec<String> = settings.iter().map(|s| (*s).to_owned()).collect();
+        SetSitePhpIniRequest::parse("fp1-php83", "example.test", 9000, &settings, ID, None).err()
+    };
+    assert_eq!(parse(&[]), None);
+    assert_eq!(parse(&["memory_limit=256M", "post_max_size=64M"]), None);
+    for bad in [
+        &["memory_limit"][..],
+        &["memory_limit=256M", "memory_limit=512M"],
+        &["open_basedir=/"],
+        &["memory_limit=256M;"],
+        &["memory_limit=1\nopen_basedir=/"],
+        &["=64M"],
+        &[" memory_limit=64M"],
+    ] {
+        assert_eq!(parse(bad), Some(RequestError::InvalidPhpSetting), "{bad:?}");
+    }
+    let one = ["memory_limit=1M".to_owned()];
+    assert_eq!(
+        SetSitePhpIniRequest::parse("fp1-php83", "example.test", 0, &one, ID, None).err(),
+        Some(RequestError::InvalidPort)
+    );
+    assert_eq!(
+        SetSitePhpIniRequest::parse("fp1-php83", "no way", 9000, &one, ID, None).err(),
+        Some(RequestError::InvalidDomain)
+    );
+}
+
+#[test]
+fn the_owners_ini_is_read_after_the_app_profile_and_open_basedir() {
+    // PHP reads a scan directory's files in alphabetical order; the later
+    // file wins. The owner's file must follow both the profile and open_basedir.
+    assert!(APP_INI_FILE < "open-basedir.ini");
+    assert!("open-basedir.ini" < SITE_INI_FILE);
+    // And nothing it can hold touches open_basedir.
+    assert!(php_setting_names().all(|name| name != "open_basedir"));
+}
+
+#[test]
+fn the_ini_text_is_the_same_for_the_same_settings() {
+    let a = ini_req(&["post_max_size=64M", "memory_limit=256M"], ID);
+    let b = ini_req(&["memory_limit=256M", "post_max_size=64M"], OTHER_ID);
+    assert_eq!(site_php_ini(&a.settings), site_php_ini(&b.settings));
+    assert_eq!(
+        site_php_ini(&a.settings).unwrap(),
+        "; Managed by OrbDen - do not edit manually\nmemory_limit = 256M\npost_max_size = 64M\n"
+    );
+    assert_eq!(site_php_ini(&Default::default()), None);
+}
+
+#[test]
+fn set_php_ini_writes_restarts_reads_back_and_is_idempotent() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let fixture = fixture_with_service();
+    let read = |f: &Fixture| {
+        read_site_php_ini(
+            &f.ctx(),
+            &ReadSitePhpIniRequest::parse("fp1-php83", "example.test").unwrap(),
+        )
+        .unwrap()
+    };
+    let empty = read(&fixture);
+    assert!(empty.settings.is_empty() && empty.unmanaged.is_empty());
+    assert_eq!(empty.app_profile, None);
+
+    set_site_php_ini(
+        &fixture.ctx(),
+        &ini_req(&["memory_limit=256M", "upload_max_filesize=32M"], OTHER_ID),
+        &CancellationToken::default(),
+    )
+    .unwrap();
+    assert_eq!(restart_count(&fixture), 1);
+    // The open_basedir file is untouched.
+    assert!(
+        fixture
+            .service_file("fp1-php83", "example.test", "open-basedir.ini")
+            .contains("open_basedir = /var/www/example:")
+    );
+    let state = read(&fixture);
+    assert_eq!(state.settings["memory_limit"], "256M");
+    assert_eq!(state.settings["upload_max_filesize"], "32M");
+    assert!(state.unmanaged.is_empty());
+
+    // The same settings, in another order: no write, no restart.
+    set_site_php_ini(
+        &fixture.ctx(),
+        &ini_req(
+            &["upload_max_filesize=32M", "memory_limit=256M"],
+            "123e4567-e89b-12d3-a456-426614174002",
+        ),
+        &CancellationToken::default(),
+    )
+    .unwrap();
+    assert_eq!(restart_count(&fixture), 1);
+
+    // No settings takes the file out.
+    set_site_php_ini(
+        &fixture.ctx(),
+        &ini_req(&[], "123e4567-e89b-12d3-a456-426614174003"),
+        &CancellationToken::default(),
+    )
+    .unwrap();
+    assert!(!site_ini_path(&fixture).exists());
+    assert_eq!(restart_count(&fixture), 2);
+    assert!(read(&fixture).settings.is_empty());
+}
+
+#[test]
+fn the_app_profile_and_the_owners_ini_are_separate_files() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let fixture = fixture_with_service();
+    set_site_app_profile(
+        &fixture.ctx(),
+        &profile_req("nextcloud", OTHER_ID),
+        &CancellationToken::default(),
+    )
+    .unwrap();
+    set_site_php_ini(
+        &fixture.ctx(),
+        &ini_req(
+            &["upload_max_filesize=2G"],
+            "123e4567-e89b-12d3-a456-426614174002",
+        ),
+        &CancellationToken::default(),
+    )
+    .unwrap();
+    // Taking the profile out leaves the owner's file, and the reverse.
+    set_site_app_profile(
+        &fixture.ctx(),
+        &profile_req("none", "123e4567-e89b-12d3-a456-426614174003"),
+        &CancellationToken::default(),
+    )
+    .unwrap();
+    assert!(site_ini_path(&fixture).exists() && !app_ini_path(&fixture).exists());
+    set_site_app_profile(
+        &fixture.ctx(),
+        &profile_req("nextcloud", "123e4567-e89b-12d3-a456-426614174004"),
+        &CancellationToken::default(),
+    )
+    .unwrap();
+    set_site_php_ini(
+        &fixture.ctx(),
+        &ini_req(&[], "123e4567-e89b-12d3-a456-426614174005"),
+        &CancellationToken::default(),
+    )
+    .unwrap();
+    assert!(!site_ini_path(&fixture).exists() && app_ini_path(&fixture).exists());
+    let state = read_site_php_ini(
+        &fixture.ctx(),
+        &ReadSitePhpIniRequest::parse("fp1-php83", "example.test").unwrap(),
+    )
+    .unwrap();
+    assert_eq!(state.app_profile.as_deref(), Some("nextcloud"));
+    fs::write(app_ini_path(&fixture), "memory_limit = 1G\n").unwrap();
+    let state = read_site_php_ini(
+        &fixture.ctx(),
+        &ReadSitePhpIniRequest::parse("fp1-php83", "example.test").unwrap(),
+    )
+    .unwrap();
+    assert_eq!(state.app_profile.as_deref(), Some("unknown"));
+}
+
+#[test]
+fn a_hand_edited_site_ini_is_reported_not_hidden() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let fixture = fixture_with_service();
+    fs::write(
+        site_ini_path(&fixture),
+        "; mine\nmemory_limit = 256M\nmemory_limit = 512M\nauto_prepend_file = /x.php\nnonsense\npost_max_size = bad\n",
+    )
+    .unwrap();
+    let state = read_site_php_ini(
+        &fixture.ctx(),
+        &ReadSitePhpIniRequest::parse("fp1-php83", "example.test").unwrap(),
+    )
+    .unwrap();
+    assert_eq!(state.settings.len(), 1);
+    assert_eq!(state.settings["memory_limit"], "256M");
+    assert_eq!(
+        state.unmanaged,
+        [
+            "memory_limit",
+            "auto_prepend_file",
+            "nonsense",
+            "post_max_size"
+        ]
+    );
+}
+
+#[test]
+fn reading_a_site_without_a_service_is_an_error_not_an_empty_answer() {
+    let fixture = Fixture::new(0);
+    let error = read_site_php_ini(
+        &fixture.ctx(),
+        &ReadSitePhpIniRequest::parse("fp1-php83", "example.test").unwrap(),
+    )
+    .unwrap_err();
+    assert!(matches!(error, Error::SiteConfigMissing));
+}
+
+#[test]
+fn set_php_ini_needs_a_site_service() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let fixture = Fixture::new(0);
+    let error = set_site_php_ini(
+        &fixture.ctx(),
+        &ini_req(&["memory_limit=256M"], ID),
+        &CancellationToken::default(),
+    )
+    .unwrap_err();
+    assert!(matches!(error, Error::SiteConfigMissing));
+    assert!(!site_ini_path(&fixture).exists());
+}
+
+#[test]
+fn a_failed_probe_after_a_php_ini_change_puts_the_old_state_back() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let fixture = fixture_with_service();
+    set_site_php_ini(
+        &fixture.ctx(),
+        &ini_req(&["memory_limit=256M"], OTHER_ID),
+        &CancellationToken::default(),
+    )
+    .unwrap();
+    let prior = fixture.service_file("fp1-php83", "example.test", SITE_INI_FILE);
+    fixture.fail_on("http_code");
+    let error = set_site_php_ini(
+        &fixture.ctx(),
+        &ini_req(&["memory_limit=1G"], "123e4567-e89b-12d3-a456-426614174002"),
+        &CancellationToken::default(),
+    )
+    .unwrap_err();
+    assert!(matches!(error, Error::SiteRolledBack));
+    assert_eq!(
+        fixture.service_file("fp1-php83", "example.test", SITE_INI_FILE),
+        prior
+    );
+    // Removing it fails the same way and brings it back.
+    let error = set_site_php_ini(
+        &fixture.ctx(),
+        &ini_req(&[], "123e4567-e89b-12d3-a456-426614174003"),
+        &CancellationToken::default(),
+    )
+    .unwrap_err();
+    assert!(matches!(error, Error::SiteRolledBack));
+    assert_eq!(
+        fixture.service_file("fp1-php83", "example.test", SITE_INI_FILE),
+        prior
+    );
+
+    // A first-time write that fails leaves no file behind.
+    fs::remove_file(site_ini_path(&fixture)).unwrap();
+    let error = set_site_php_ini(
+        &fixture.ctx(),
+        &ini_req(&["memory_limit=2G"], "123e4567-e89b-12d3-a456-426614174004"),
+        &CancellationToken::default(),
+    )
+    .unwrap_err();
+    assert!(matches!(error, Error::SiteRolledBack));
+    assert!(!site_ini_path(&fixture).exists());
+}
+
+#[test]
+fn moving_a_site_to_another_pool_carries_its_ini_files() {
+    let fixture = Fixture::new(0);
+    let from = RuntimeId::parse("fp1-php83").unwrap();
+    let to = RuntimeId::parse("fp1-php84").unwrap();
+    let domain = Domain::parse("example.test").unwrap();
+    let dir = fixture.site_services_root.as_path();
+    // Nothing to carry: nothing is created.
+    carry_site_ini_files(&fixture.ctx(), &from, &to, &domain).unwrap();
+    assert!(!dir.join("fp1-php84").exists());
+
+    fs::create_dir_all(dir.join("fp1-php83/example.test")).unwrap();
+    for (name, text) in [
+        (APP_INI_FILE, "a = 1\n"),
+        (SITE_INI_FILE, "memory_limit = 2G\n"),
+        ("open-basedir.ini", "open_basedir = /x\n"),
+        ("run", "#!/bin/sh\n"),
+    ] {
+        fs::write(dir.join("fp1-php83/example.test").join(name), text).unwrap();
+    }
+    carry_site_ini_files(&fixture.ctx(), &from, &to, &domain).unwrap();
+    let target = dir.join("fp1-php84/example.test");
+    assert_eq!(
+        fs::read_to_string(target.join(APP_INI_FILE)).unwrap(),
+        "a = 1\n"
+    );
+    assert_eq!(
+        fs::read_to_string(target.join(SITE_INI_FILE)).unwrap(),
+        "memory_limit = 2G\n"
+    );
+    // Only the owner's settings travel: the rest is regenerated.
+    assert!(!target.join("run").exists() && !target.join("open-basedir.ini").exists());
+}
