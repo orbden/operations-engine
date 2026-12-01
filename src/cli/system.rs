@@ -210,6 +210,20 @@ pub enum SystemCommand {
     /// Report pending apt upgrades, a pending reboot and the last apt refresh
     /// and upgrade (read-only; unreadable facts are `unknown`).
     UpdatesStatus,
+    /// Remove every line holding the key with this SHA-256 fingerprint from
+    /// a local account's `~/.ssh/authorized_keys`, keeping owner and mode and
+    /// refusing to leave the file without a key.
+    RemoveAuthorizedKey {
+        #[arg(long)]
+        user: String,
+        /// `SHA256:<base64>`, as `ssh-keygen -lf` prints it.
+        #[arg(long)]
+        fingerprint: String,
+        #[arg(long = "request-id")]
+        request_id: String,
+        #[arg(long = "idempotency-key")]
+        idempotency_key: Option<String>,
+    },
     /// Disable and remove the managed `/swapfile` and its fstab entry.
     DeleteSwap {
         #[arg(long = "request-id")]
@@ -250,6 +264,7 @@ impl SystemCommand {
             Self::UpdatesCheck { .. } => "system.updatesCheck",
             Self::UpdatesApply { .. } => "system.updatesApply",
             Self::DeleteSwap { .. } => "system.deleteSwap",
+            Self::RemoveAuthorizedKey { .. } => "system.removeAuthorizedKey",
             Self::ResizeSwap { .. } => "system.resizeSwap",
         }
     }

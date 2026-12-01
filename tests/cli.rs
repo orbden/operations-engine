@@ -201,6 +201,7 @@ fn capabilities_describe_only_implemented_operations() {
             "system.installDocker",
             "system.startDocker",
             "system.signalProcess",
+            "system.removeAuthorizedKey",
             "system.updatesStatus",
             "system.updatesCheck",
             "system.updatesApply",
@@ -850,5 +851,45 @@ fn panel_state_rejects_bad_input_before_touching_state() {
         assert_eq!(response["ok"], false, "{args:?}");
         assert_eq!(response["error"]["code"], "INVALID_INPUT", "{args:?}");
         assert_eq!(response["error"]["message"], message, "{args:?}");
+    }
+}
+
+#[test]
+fn remove_authorized_key_rejects_input_before_reading_the_config() {
+    for (user, fingerprint, message) in [
+        (
+            "Root",
+            "SHA256:QCrxwyo0qR0MO7ehQ1JIItsxTVsqTL0DINpEPUZrn4g",
+            "user is not a valid account name",
+        ),
+        (
+            "deploy",
+            "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5 a@b",
+            "fingerprint must be SHA256: followed by 43 base64 characters",
+        ),
+    ] {
+        let output = Command::cargo_bin("ops-engine")
+            .expect("binary should build")
+            .args([
+                "system",
+                "remove-authorized-key",
+                "--user",
+                user,
+                "--fingerprint",
+                fingerprint,
+                "--request-id",
+                "123e4567-e89b-12d3-a456-426614174000",
+            ])
+            .assert()
+            .failure()
+            .get_output()
+            .stdout
+            .clone();
+        let response: Value =
+            serde_json::from_slice(&output).expect("stdout should contain one JSON response");
+        assert_eq!(response["operation"], "system.removeAuthorizedKey");
+        assert_eq!(response["ok"], false);
+        assert_eq!(response["error"]["code"], "INVALID_INPUT");
+        assert_eq!(response["error"]["message"], message);
     }
 }

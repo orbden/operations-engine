@@ -163,6 +163,12 @@ pub fn run(command: SystemCommand) -> Result<Response, ResponseBuildError> {
             request_id,
             idempotency_key,
         } => swap(SwapAction::Delete, &request_id, idempotency_key.as_deref()),
+        SystemCommand::RemoveAuthorizedKey {
+            user,
+            fingerprint,
+            request_id,
+            idempotency_key,
+        } => remove_authorized_key(&user, &fingerprint, &request_id, idempotency_key.as_deref()),
         SystemCommand::ResizeSwap {
             size_mb,
             request_id,
@@ -321,6 +327,76 @@ fn swap(
             operation,
             ErrorCode::UnsupportedPlatform,
             "swap management requires a Linux host",
+        ))
+    }
+}
+
+fn remove_authorized_key(
+    user: &str,
+    fingerprint: &str,
+    request_id: &str,
+    key: Option<&str>,
+) -> Result<Response, ResponseBuildError> {
+    const OPERATION: &str = "system.removeAuthorizedKey";
+    #[cfg(unix)]
+    {
+        use crate::{config::EngineConfig, filesystem::ManagedRoot, ssh_authorized_keys as op};
+        let request = match op::Request::parse(user, fingerprint, request_id, key) {
+            Ok(v) => v,
+            Err(error) => {
+                let message = match error {
+                    op::RequestError::InvalidUser => "user is not a valid account name",
+                    op::RequestError::InvalidFingerprint => {
+                        "fingerprint must be SHA256: followed by 43 base64 characters"
+                    }
+                    _ => "request-id or idempotency-key is invalid",
+                };
+                return Ok(Response::failure(
+                    OPERATION,
+                    ErrorCode::InvalidInput,
+                    message,
+                ));
+            }
+        };
+        let config = match EngineConfig::load_root_owned(std::path::Path::new(CONFIG_PATH)) {
+            Ok(v) => v,
+            Err(_) => {
+                return Ok(Response::failure(
+                    OPERATION,
+                    ErrorCode::Internal,
+                    crate::commands::CONFIG_UNAVAILABLE_MESSAGE,
+                ));
+            }
+        };
+        let state = match ManagedRoot::open(&config.state_root) {
+            Ok(v) => v,
+            Err(_) => {
+                return Ok(Response::failure(
+                    OPERATION,
+                    ErrorCode::Internal,
+                    "engine state root is unavailable",
+                ));
+            }
+        };
+        let ctx = op::Context {
+            engine_state: &state,
+            passwd_file: std::path::Path::new(op::PASSWD_FILE),
+        };
+        match op::execute(&ctx, &request, &CancellationToken::default()) {
+            Ok(v) | Err(op::Error::PostCommit(v)) => Response::success(OPERATION, v),
+            Err(e) => {
+                let (code, message) = e.protocol();
+                Ok(Response::failure(OPERATION, code, &message))
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (user, fingerprint, request_id, key);
+        Ok(Response::failure(
+            OPERATION,
+            ErrorCode::UnsupportedPlatform,
+            "authorized_keys management requires a Unix host",
         ))
     }
 }
