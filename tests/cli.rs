@@ -249,7 +249,9 @@ fn capabilities_describe_only_implemented_operations() {
             "site.adminLogin",
             "panelState.get",
             "panelState.put",
-            "panelState.retire"
+            "panelState.retire",
+            "panelState.historyList",
+            "panelState.historyAppend"
         ])
     );
     assert_eq!(response["result"]["features"]["mutations"], true);
@@ -746,6 +748,71 @@ fn panel_state_rejects_bad_input_before_touching_state() {
                 ID,
             ],
             "panelState.put",
+            "request-file must be a root-owned regular file within the size limit",
+        ),
+        (
+            vec!["panel-state", "get", "--scope", "user"],
+            "panelState.get",
+            "user is required for this scope",
+        ),
+        (
+            vec![
+                "panel-state",
+                "get",
+                "--scope",
+                "user",
+                "--user",
+                "Bad User",
+            ],
+            "panelState.get",
+            "user is invalid",
+        ),
+        (
+            vec![
+                "panel-state",
+                "get",
+                "--scope",
+                "server",
+                "--user",
+                "deploy",
+            ],
+            "panelState.get",
+            "user is only valid for the user scope",
+        ),
+        (
+            vec![
+                "panel-state",
+                "history-list",
+                "--user",
+                "deploy",
+                "--kind",
+                "audit",
+            ],
+            "panelState.historyList",
+            "kind is invalid",
+        ),
+        (
+            vec![
+                "panel-state",
+                "history-list",
+                "--user",
+                "../x",
+                "--kind",
+                "compose",
+            ],
+            "panelState.historyList",
+            "user is invalid",
+        ),
+        (
+            vec![
+                "panel-state",
+                "history-append",
+                "--request-file",
+                "/nonexistent",
+                "--request-id",
+                ID,
+            ],
+            "panelState.historyAppend",
             "request-file must be a root-owned regular file within the size limit",
         ),
         (

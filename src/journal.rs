@@ -409,7 +409,7 @@ fn has_query_pair(lower: &str) -> bool {
 }
 
 /// A secret-looking word followed by `=` or `:` (`password=…`, `token: …`).
-fn has_secret_assignment(lower: &str) -> bool {
+pub(crate) fn has_secret_assignment(lower: &str) -> bool {
     SECRET_WORDS.iter().any(|word| {
         lower.match_indices(word).any(|(index, _)| {
             lower[index + word.len()..]

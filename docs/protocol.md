@@ -260,6 +260,32 @@ leaves both and a retry finishes). Retiring a site that has no document answers
 once it is 180 days old; there is no timer because the engine is not a daemon,
 and a document that cannot be read is never removed.
 
+### Per-user settings and configuration history
+
+`panel-state get --scope user --user <name>` and a `put` request with
+`{"scope": "user", "user": "<name>", "expectedRevision": n, "settings": {...}}`
+keep one SSH user's preferences in `users/<name>.json` with the same revision,
+conflict and replay rules as the other documents. `settings` is the closed set
+`aiDiagnosticsMaxBundleKb` and `aiDiagnosticsMaxOutputKb` (1 to 65536) and
+`wpPluginFreshnessCheck` (boolean); the index lists the users. The user name
+(lowercase letters, digits, `_`, `-`, `.`, at most 32 bytes, starting with a letter
+or `_`) is a label the client sends. It separates people's settings; it is not an
+authenticated identity and protects nobody's file from another panel client.
+
+`panel-state history-append --request-file <path> --request-id <uuid>` takes
+`{"user", "kind", "key", "at", "content"}` (`kind`: `siteConfig`, `compose` or
+`stackDeploy`; `key`: a file or stack name, `[A-Za-z0-9._-]`, at most 128; `at`:
+the Unix time of the change; `content`: at most 64 KiB) and stores it under
+`history/<user>/<kind>.json` (0700/0600). The entry id is the SHA-256 of kind, key,
+`at` and content, each followed by a NUL byte; an id that is already there is not
+added again (`added: false`), so history from two computers is simply the union.
+Only the newest 50 entries of a key are kept, and an entry older than all of them
+is not stored. Content with a secret-looking assignment (`password=...`,
+`token: ...`) is refused, and a history file that cannot be read fails the call
+(unknown) instead of being overwritten. `panel-state history-list --user
+<name> --kind <kind> [--key <key>] [--limit <n>]` is read-only, answers newest
+first, at most 200 (`truncated` says more exist).
+
 ## `site.changeLog.append`, `site.changeLog.list`
 
 The change journal answers "who changed what on which site, when, with which

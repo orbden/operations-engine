@@ -309,6 +309,8 @@ pub const OPERATIONS: &[&str] = &[
     "panelState.get",
     "panelState.put",
     "panelState.retire",
+    "panelState.historyList",
+    "panelState.historyAppend",
 ];
 
 /// CMS kinds the one-time admin login supports.

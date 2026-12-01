@@ -68,6 +68,7 @@ const SERVER: &str = "server.json";
 const INDEX: &str = "index.json";
 const SITES: &str = "sites";
 const RETIRED: &str = "retired";
+const USERS: &str = "users";
 
 /// Fragments that also mark a key as a secret in settings, on top of the
 /// journal's secret words.
@@ -192,6 +193,48 @@ pub struct ServerSettings {
     pub ai_policy: Option<Value>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub service_configs: BTreeMap<String, Value>,
+}
+
+/// Preferences of one SSH user on this server. The user name is a label the
+/// client sends, not an authenticated identity: it separates people's settings,
+/// it does not protect one person's from another's.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct UserSettings {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ai_diagnostics_max_bundle_kb: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ai_diagnostics_max_output_kb: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wp_plugin_freshness_check: Option<bool>,
+}
+
+impl UserSettings {
+    pub fn validate(&self) -> Result<(), Rejected> {
+        for value in [
+            self.ai_diagnostics_max_bundle_kb,
+            self.ai_diagnostics_max_output_kb,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if !(1..=65_536).contains(&value) {
+                return reject("an AI diagnostics limit must be between 1 and 65536 KB");
+            }
+        }
+        Ok(())
+    }
+}
+
+/// An SSH user name: lowercase letters, digits, `_`, `-` and `.`, at most 32
+/// bytes, starting with a letter or `_`.
+pub(crate) fn user_name_ok(value: &str) -> bool {
+    charset_ok(
+        value,
+        32,
+        |b| b.is_ascii_lowercase() || b == b'_',
+        |b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-' | b'.'),
+    )
 }
 
 fn reject<T>(message: &'static str) -> Result<T, Rejected> {
@@ -409,18 +452,25 @@ enum RawPut {
         expected_revision: u64,
         settings: Box<SiteSettings>,
     },
+    User {
+        user: String,
+        expected_revision: u64,
+        settings: UserSettings,
+    },
 }
 
 #[derive(Debug)]
 pub enum Target {
     Server,
     Site(SiteId),
+    User(String),
 }
 
 #[derive(Debug)]
 pub enum Settings {
     Server(ServerSettings),
     Site(SiteSettings),
+    User(UserSettings),
 }
 
 #[derive(Debug)]
@@ -459,6 +509,21 @@ impl PutRequest {
                     settings: Settings::Site(*settings),
                 })
             }
+            RawPut::User {
+                user,
+                expected_revision,
+                settings,
+            } => {
+                if !user_name_ok(&user) {
+                    return reject("user is invalid");
+                }
+                settings.validate()?;
+                Ok(Self {
+                    target: Target::User(user),
+                    expected_revision,
+                    settings: Settings::User(settings),
+                })
+            }
         }
     }
 }
@@ -470,22 +535,34 @@ pub enum Query {
     Server,
     Site(SiteId),
     Retired(SiteId),
+    User(String),
 }
 
 impl Query {
-    pub fn parse(scope: &str, site_id: Option<&str>) -> Result<Self, Rejected> {
+    pub fn parse(scope: &str, site_id: Option<&str>, user: Option<&str>) -> Result<Self, Rejected> {
         let site = |value: Option<&str>| {
             value
                 .ok_or(Rejected("site-id is required for this scope"))
                 .and_then(|id| SiteId::parse(id).map_err(|_| Rejected("site-id is invalid")))
         };
+        if scope == "user" {
+            return match (user, site_id) {
+                (Some(user), None) if user_name_ok(user) => Ok(Self::User(user.to_string())),
+                (Some(_), None) => reject("user is invalid"),
+                (None, _) => reject("user is required for this scope"),
+                (Some(_), Some(_)) => reject("site-id is not valid for this scope"),
+            };
+        }
+        if user.is_some() {
+            return reject("user is only valid for the user scope");
+        }
         match (scope, site_id) {
             ("index", None) => Ok(Self::Index),
             ("server", None) => Ok(Self::Server),
             ("index" | "server", Some(_)) => reject("site-id is not valid for this scope"),
             ("site", id) => Ok(Self::Site(site(id)?)),
             ("retired", id) => Ok(Self::Retired(site(id)?)),
-            _ => reject("scope must be index, server, site or retired"),
+            _ => reject("scope must be index, server, site, retired or user"),
         }
     }
 }
@@ -547,6 +624,14 @@ struct IndexSite {
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
+struct IndexUser {
+    user: String,
+    revision: u64,
+    updated_at: u64,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
 struct IndexRetired {
     site_id: String,
     domain: String,
@@ -563,6 +648,7 @@ struct Index {
     server: Option<IndexServer>,
     sites: Vec<IndexSite>,
     retired: Vec<IndexRetired>,
+    users: Vec<IndexUser>,
     /// Files that exist but cannot be read; their state is unknown.
     unreadable: Vec<String>,
 }
@@ -684,6 +770,7 @@ fn build_index(root: &ManagedRoot, now: u64) -> Result<Index, PanelStateError> {
         server: None,
         sites: Vec::new(),
         retired: Vec::new(),
+        users: Vec::new(),
         unreadable: Vec::new(),
     };
     match read_summary(root, &rel(SERVER)) {
@@ -735,6 +822,32 @@ fn build_index(root: &ManagedRoot, now: u64) -> Result<Index, PanelStateError> {
                     revision: summary.revision,
                     updated_at: summary.updated_at,
                 });
+            }
+        }
+    }
+    if let Some(dir) = open_dir(root, USERS, false)? {
+        let mut names = json_names(&dir)?;
+        names.sort();
+        for name in names {
+            let Some(user) = name
+                .strip_suffix(".json")
+                .filter(|stem| user_name_ok(stem))
+                .map(str::to_owned)
+            else {
+                index.unreadable.push(format!("{USERS}/{name}"));
+                continue;
+            };
+            match read_summary(&dir, &rel(&name)) {
+                Ok(Some(summary)) => index.users.push(IndexUser {
+                    user,
+                    revision: summary.revision,
+                    updated_at: summary.updated_at,
+                }),
+                Ok(None) => {}
+                Err(PanelStateError::Corrupt) => {
+                    index.unreadable.push(format!("{USERS}/{name}"));
+                }
+                Err(error) => return Err(error),
             }
         }
     }
@@ -802,6 +915,7 @@ pub fn get(state: &ManagedRoot, query: &Query, now: u64) -> Result<GetOutcome, P
                         server: None,
                         sites: Vec::new(),
                         retired: Vec::new(),
+                        users: Vec::new(),
                         unreadable: Vec::new(),
                     })
                     .map_err(|_| PanelStateError::Io)?,
@@ -821,6 +935,12 @@ pub fn get(state: &ManagedRoot, query: &Query, now: u64) -> Result<GetOutcome, P
         Query::Server => read_envelope::<ServerSettings>(&root, &rel(SERVER))?
             .map(to_document)
             .transpose()?,
+        Query::User(user) => match open_dir(&root, USERS, false)? {
+            Some(dir) => read_envelope::<UserSettings>(&dir, &rel(format!("{user}.json")))?
+                .map(to_document)
+                .transpose()?,
+            None => None,
+        },
         Query::Site(id) | Query::Retired(id) => {
             let folder = if matches!(query, Query::Site(_)) {
                 SITES
@@ -927,6 +1047,32 @@ pub fn put(
                 replayed: false,
             }
         }
+        (Target::User(user), Settings::User(settings)) => {
+            let users = open_dir(&root, USERS, true)?.ok_or(PanelStateError::Io)?;
+            let path = rel(format!("{user}.json"));
+            let existing = read_envelope::<UserSettings>(&users, &path)?;
+            if let Some(done) = replay(&existing, request_id) {
+                return Ok(done);
+            }
+            let revision = next_revision(&existing, request.expected_revision)?;
+            write_envelope(
+                &users,
+                &path,
+                &Envelope {
+                    schema_version: SCHEMA_VERSION,
+                    revision,
+                    updated_at: now,
+                    last_request_id: request_id.to_string(),
+                    retired_at: None,
+                    settings: settings.clone(),
+                },
+            )?;
+            WriteOutcome {
+                revision,
+                updated_at: now,
+                replayed: false,
+            }
+        }
         _ => return Err(PanelStateError::Io),
     };
     purge_expired(&root, now)?;
@@ -967,6 +1113,8 @@ pub fn retire(
         replayed: false,
     })
 }
+
+pub mod history;
 
 #[cfg(test)]
 mod tests;

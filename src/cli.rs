@@ -299,12 +299,37 @@ impl JournalCommand {
 pub enum PanelStateCommand {
     /// Read one settings document, or the index of all of them (read-only).
     Get {
-        /// `index`, `server`, `site` or `retired`.
+        /// `index`, `server`, `site`, `retired` or `user`.
         #[arg(long)]
         scope: String,
         /// The site, for `site` and `retired`.
         #[arg(long = "site-id")]
         site_id: Option<String>,
+        /// The SSH user, for `user`.
+        #[arg(long)]
+        user: Option<String>,
+    },
+    /// List one user's configuration history of a kind, newest first (read-only).
+    HistoryList {
+        #[arg(long)]
+        user: String,
+        /// `siteConfig`, `compose` or `stackDeploy`.
+        #[arg(long)]
+        kind: String,
+        #[arg(long)]
+        key: Option<String>,
+        /// At most 200 (the default).
+        #[arg(long)]
+        limit: Option<usize>,
+    },
+    /// Append one history entry; an entry that is already there is not added twice.
+    HistoryAppend {
+        #[arg(long = "request-file")]
+        request_file: PathBuf,
+        #[arg(long = "request-id")]
+        request_id: String,
+        #[arg(long = "idempotency-key")]
+        idempotency_key: Option<String>,
     },
     /// Write one settings document if its revision is the expected one.
     Put {
@@ -332,6 +357,8 @@ impl PanelStateCommand {
             Self::Get { .. } => "panelState.get",
             Self::Put { .. } => "panelState.put",
             Self::Retire { .. } => "panelState.retire",
+            Self::HistoryList { .. } => "panelState.historyList",
+            Self::HistoryAppend { .. } => "panelState.historyAppend",
         }
     }
 }
