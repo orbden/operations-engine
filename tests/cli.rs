@@ -202,6 +202,7 @@ fn capabilities_describe_only_implemented_operations() {
             "system.startDocker",
             "system.signalProcess",
             "system.removeAuthorizedKey",
+            "system.addAuthorizedKey",
             "system.updatesStatus",
             "system.updatesCheck",
             "system.updatesApply",
@@ -889,6 +890,51 @@ fn remove_authorized_key_rejects_input_before_reading_the_config() {
             serde_json::from_slice(&output).expect("stdout should contain one JSON response");
         assert_eq!(response["operation"], "system.removeAuthorizedKey");
         assert_eq!(response["ok"], false);
+        assert_eq!(response["error"]["code"], "INVALID_INPUT");
+        assert_eq!(response["error"]["message"], message);
+    }
+}
+
+#[test]
+fn add_authorized_key_rejects_input_before_reading_the_config() {
+    for (user, public_key, message) in [
+        (
+            "Root",
+            "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAINUwkZKaOChkgduAwsfTlc+EWRDX1zGWorR5KEn0Caio a@b",
+            "user is not a valid account name",
+        ),
+        (
+            "deploy",
+            "no-pty ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAINUwkZKaOChkgduAwsfTlc+EWRDX1zGWorR5KEn0Caio",
+            "public-key must start with a supported key type (ssh-ed25519, ssh-rsa, \
+             ecdsa-sha2-nistp256/384/521 or a security-key type); options are not accepted",
+        ),
+        (
+            "deploy",
+            "ssh-ed25519 AAAA\nssh-rsa AAAA",
+            "public-key must be one line: type, base64 key and an optional comment",
+        ),
+    ] {
+        let output = Command::cargo_bin("ops-engine")
+            .expect("binary should build")
+            .args([
+                "system",
+                "add-authorized-key",
+                "--user",
+                user,
+                "--public-key",
+                public_key,
+                "--request-id",
+                "123e4567-e89b-12d3-a456-426614174000",
+            ])
+            .assert()
+            .failure()
+            .get_output()
+            .stdout
+            .clone();
+        let response: Value =
+            serde_json::from_slice(&output).expect("stdout should contain one JSON response");
+        assert_eq!(response["operation"], "system.addAuthorizedKey");
         assert_eq!(response["error"]["code"], "INVALID_INPUT");
         assert_eq!(response["error"]["message"], message);
     }

@@ -138,8 +138,10 @@ impl Host {
         fs::write(
             self.dir.path().join("passwd"),
             format!(
-                "root:x:0:0:root:/root:/bin/sh\nalice:x:{uid}:{uid}:Alice:{}:/bin/sh\n",
-                self.dir.path().join("home").display()
+                "root:x:0:0:root:/root:/bin/sh\nalice:x:{uid}:{gid}:Alice:{}:/bin/sh\n",
+                self.dir.path().join("home").display(),
+                // SAFETY: getgid has no failure mode.
+                gid = unsafe { libc::getgid() },
             ),
         )
         .unwrap();
@@ -372,5 +374,191 @@ fn request_parse_rejects_bad_input() {
     assert_eq!(
         Request::parse("alice", ED25519_FP, ID, Some("")).err(),
         Some(RequestError::InvalidIdempotencyKey)
+    );
+}
+
+// ── system.addAuthorizedKey ──────────────────────────────────────────────────
+
+impl Host {
+    fn add(&self, user: &str, line: &str, id: &str, key: Option<&str>) -> Result<AddResult, Error> {
+        let state =
+            ManagedRoot::open(&TrustedRoot::parse(self.dir.path().join("state")).unwrap()).unwrap();
+        let passwd = self.dir.path().join("passwd");
+        let ctx = Context {
+            engine_state: &state,
+            passwd_file: &passwd,
+        };
+        let req = AddRequest::parse(user, line, id, key).unwrap();
+        execute_add(&ctx, &req, &CancellationToken::default())
+    }
+}
+
+#[test]
+fn public_key_line_accepts_plain_keys_and_normalizes_spacing() {
+    for (line, fp) in [(ED25519, ED25519_FP), (ECDSA, ECDSA_FP), (RSA, RSA_FP)] {
+        let parsed = PublicKeyLine::parse(line).unwrap();
+        assert_eq!(
+            (parsed.line.as_str(), parsed.fingerprint.as_str()),
+            (line, fp)
+        );
+    }
+    let (kind, rest) = ED25519.split_once(' ').unwrap();
+    let (blob, comment) = rest.split_once(' ').unwrap();
+    let spaced = format!("  {kind}   {blob}  {comment}  \n");
+    assert_eq!(PublicKeyLine::parse(&spaced).unwrap().line, ED25519);
+    let bare = format!("{kind} {blob}");
+    assert_eq!(PublicKeyLine::parse(&bare).unwrap().line, bare);
+    let two_words = format!("{kind} {blob} alice at laptop");
+    assert_eq!(PublicKeyLine::parse(&two_words).unwrap().line, two_words);
+}
+
+#[test]
+fn public_key_line_rejects_what_is_not_one_plain_key() {
+    let (kind, rest) = ED25519.split_once(' ').unwrap();
+    let blob = rest.split_once(' ').unwrap().0;
+    let rsa_blob = RSA.split(' ').nth(1).unwrap();
+    for (line, expected) in [
+        (String::new(), KeyLineError::Empty),
+        ("   \n".into(), KeyLineError::Empty),
+        (format!("no-pty {ED25519}"), KeyLineError::UnknownType),
+        (
+            format!("command=\"id\" {ED25519}"),
+            KeyLineError::UnknownType,
+        ),
+        (format!("ssh-dss {blob}"), KeyLineError::UnknownType),
+        (kind.to_string(), KeyLineError::InvalidBlob),
+        (format!("{kind} not-base64!"), KeyLineError::InvalidBlob),
+        // The blob's embedded type must be the one named.
+        (format!("{kind} {rsa_blob}"), KeyLineError::InvalidBlob),
+        (format!("{ED25519}\n{RSA}"), KeyLineError::ControlCharacter),
+        (format!("{kind}\t{blob}"), KeyLineError::ControlCharacter),
+        (
+            format!("{kind} {blob} a\rb"),
+            KeyLineError::ControlCharacter,
+        ),
+        (
+            format!("{kind} {blob} {}", "c".repeat(257)),
+            KeyLineError::CommentTooLong,
+        ),
+        (format!("{kind} {blob} usér"), KeyLineError::CommentTooLong),
+        (
+            format!("{kind} {}", "A".repeat(MAX_KEY_LINE_BYTES)),
+            KeyLineError::TooLong,
+        ),
+    ] {
+        assert_eq!(PublicKeyLine::parse(&line), Err(expected), "{line:?}");
+    }
+    assert!(PublicKeyLine::parse(&format!("{kind} {blob} {}", "c".repeat(256))).is_ok());
+}
+
+#[test]
+fn adds_a_key_after_the_existing_lines_keeping_owner_and_mode() {
+    // No trailing newline: the new key must start on its own line.
+    let original = format!("# mine\n{RSA}");
+    let host = Host::new(&original);
+    let result = host.add("alice", ED25519, ID, None).unwrap();
+    assert!(result.changed && !result.created_file);
+    assert_eq!((result.keys, result.fingerprint.as_str()), (2, ED25519_FP));
+    assert_eq!(host.contents(), format!("# mine\n{RSA}\n{ED25519}\n"));
+    let meta = fs::metadata(host.file()).unwrap();
+    assert_eq!((meta.mode() & 0o777, meta.uid()), (0o640, host.uid));
+    assert_eq!(host.ssh_entries(), vec!["authorized_keys"]);
+}
+
+#[test]
+fn a_key_already_there_is_left_as_it_is() {
+    // Present with options and another comment: the same key all the same.
+    let original = format!(
+        "no-pty {} other\n{RSA}\n",
+        ED25519.rsplit_once(' ').unwrap().0
+    );
+    let host = Host::new(&original);
+    let before = fs::metadata(host.file()).unwrap();
+    let result = host.add("alice", ED25519, ID, None).unwrap();
+    assert!(!result.changed && !result.created_file);
+    assert_eq!(result.keys, 2);
+    assert_eq!(host.contents(), original);
+    assert_eq!(fs::metadata(host.file()).unwrap().ino(), before.ino());
+}
+
+#[test]
+fn creates_ssh_and_the_file_for_the_account_when_missing() {
+    let host = Host::empty();
+    let result = host.add("alice", ED25519, ID, None).unwrap();
+    assert!(result.changed && result.created_file);
+    assert_eq!(result.keys, 1);
+    assert_eq!(host.contents(), format!("{ED25519}\n"));
+    let dir = fs::metadata(host.ssh()).unwrap();
+    assert_eq!((dir.mode() & 0o777, dir.uid()), (0o700, host.uid));
+    let file = fs::metadata(host.file()).unwrap();
+    assert_eq!((file.mode() & 0o777, file.uid()), (0o600, host.uid));
+
+    // `.ssh` there, the file not.
+    fs::remove_file(host.file()).unwrap();
+    let again = host.add("alice", ED25519, ID_2, None).unwrap();
+    assert!(again.created_file);
+    assert_eq!(host.contents(), format!("{ED25519}\n"));
+}
+
+#[test]
+fn refuses_a_missing_home_or_one_the_account_does_not_own() {
+    let host = Host::empty();
+    host.passwd(host.uid + 1);
+    let error = host.add("alice", ED25519, ID, None).unwrap_err();
+    assert!(matches!(error, Error::UnsafeHome), "{error:?}");
+    assert!(!host.ssh().exists());
+
+    host.passwd(host.uid);
+    fs::remove_dir(host.dir.path().join("home")).unwrap();
+    let error = host.add("alice", ED25519, ID_2, None).unwrap_err();
+    assert!(matches!(error, Error::NoHome), "{error:?}");
+    assert_eq!(error.protocol().0, ErrorCode::NotFound);
+}
+
+#[test]
+fn add_refuses_unsafe_files() {
+    let host = Host::new(&format!("{RSA}\n"));
+    let real = host.dir.path().join("real_keys");
+    fs::rename(host.file(), &real).unwrap();
+    symlink(&real, host.file()).unwrap();
+    assert!(matches!(
+        host.add("alice", ED25519, ID, None),
+        Err(Error::UnsafeFile)
+    ));
+    assert_eq!(fs::read_to_string(&real).unwrap(), format!("{RSA}\n"));
+
+    fs::remove_file(host.file()).unwrap();
+    fs::hard_link(&real, host.file()).unwrap();
+    assert!(matches!(
+        host.add("alice", ED25519, ID_2, None),
+        Err(Error::UnsafeFile)
+    ));
+}
+
+#[test]
+fn an_add_retry_replays_and_add_then_remove_round_trips() {
+    let host = Host::new(&format!("{RSA}\n"));
+    let first = host.add("alice", ED25519, ID, Some("add-1")).unwrap();
+    let again = host.add("alice", ED25519, ID_2, Some("add-1")).unwrap();
+    assert!(first.changed && again.changed);
+    assert_eq!(again.completed_at_unix_secs, first.completed_at_unix_secs);
+    let removed = host.run("alice", ED25519_FP, ID_3, None).unwrap();
+    assert_eq!(removed.removed_lines, 1);
+    assert_eq!(host.contents(), format!("{RSA}\n"));
+}
+
+#[test]
+fn add_request_parse_rejects_bad_input() {
+    assert_eq!(
+        AddRequest::parse("Bad", ED25519, ID, None).err(),
+        Some(AddRequestError::InvalidUser)
+    );
+    assert_eq!(
+        AddRequest::parse("alice", "ssh-dss AAAA", ID, None).err(),
+        Some(AddRequestError::InvalidKey(KeyLineError::UnknownType))
+    );
+    assert_eq!(
+        AddRequest::parse("alice", ED25519, "nope", None).err(),
+        Some(AddRequestError::InvalidRequestId)
     );
 }
