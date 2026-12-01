@@ -709,7 +709,7 @@ fn panel_state_rejects_bad_input_before_touching_state() {
         (
             vec!["panel-state", "get", "--scope", "everything"],
             "panelState.get",
-            "scope must be index, server, site or retired",
+            "scope must be index, server, site, retired or user",
         ),
         (
             vec!["panel-state", "get", "--scope", "site"],
