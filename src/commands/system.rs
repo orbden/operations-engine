@@ -169,6 +169,12 @@ pub fn run(command: SystemCommand) -> Result<Response, ResponseBuildError> {
             request_id,
             idempotency_key,
         } => remove_authorized_key(&user, &fingerprint, &request_id, idempotency_key.as_deref()),
+        SystemCommand::AddAuthorizedKey {
+            user,
+            public_key,
+            request_id,
+            idempotency_key,
+        } => add_authorized_key(&user, &public_key, &request_id, idempotency_key.as_deref()),
         SystemCommand::ResizeSwap {
             size_mb,
             request_id,
@@ -340,7 +346,7 @@ fn remove_authorized_key(
     const OPERATION: &str = "system.removeAuthorizedKey";
     #[cfg(unix)]
     {
-        use crate::{config::EngineConfig, filesystem::ManagedRoot, ssh_authorized_keys as op};
+        use crate::ssh_authorized_keys as op;
         let request = match op::Request::parse(user, fingerprint, request_id, key) {
             Ok(v) => v,
             Err(error) => {
@@ -358,37 +364,10 @@ fn remove_authorized_key(
                 ));
             }
         };
-        let config = match EngineConfig::load_root_owned(std::path::Path::new(CONFIG_PATH)) {
-            Ok(v) => v,
-            Err(_) => {
-                return Ok(Response::failure(
-                    OPERATION,
-                    ErrorCode::Internal,
-                    crate::commands::CONFIG_UNAVAILABLE_MESSAGE,
-                ));
-            }
-        };
-        let state = match ManagedRoot::open(&config.state_root) {
-            Ok(v) => v,
-            Err(_) => {
-                return Ok(Response::failure(
-                    OPERATION,
-                    ErrorCode::Internal,
-                    "engine state root is unavailable",
-                ));
-            }
-        };
-        let ctx = op::Context {
-            engine_state: &state,
-            passwd_file: std::path::Path::new(op::PASSWD_FILE),
-        };
-        match op::execute(&ctx, &request, &CancellationToken::default()) {
-            Ok(v) | Err(op::Error::PostCommit(v)) => Response::success(OPERATION, v),
-            Err(e) => {
-                let (code, message) = e.protocol();
-                Ok(Response::failure(OPERATION, code, &message))
-            }
-        }
+        authorized_keys_run(OPERATION, |ctx| {
+            op::execute(ctx, &request, &CancellationToken::default())
+                .map(|v| serde_json::to_value(v).expect("result serializes"))
+        })
     }
     #[cfg(not(unix))]
     {
@@ -398,6 +377,94 @@ fn remove_authorized_key(
             ErrorCode::UnsupportedPlatform,
             "authorized_keys management requires a Unix host",
         ))
+    }
+}
+
+fn add_authorized_key(
+    user: &str,
+    public_key: &str,
+    request_id: &str,
+    key: Option<&str>,
+) -> Result<Response, ResponseBuildError> {
+    const OPERATION: &str = "system.addAuthorizedKey";
+    #[cfg(unix)]
+    {
+        use crate::ssh_authorized_keys as op;
+        let request = match op::AddRequest::parse(user, public_key, request_id, key) {
+            Ok(v) => v,
+            Err(error) => {
+                let message = match error {
+                    op::AddRequestError::InvalidUser => "user is not a valid account name",
+                    op::AddRequestError::InvalidKey(op::KeyLineError::UnknownType) => {
+                        "public-key must start with a supported key type (ssh-ed25519, ssh-rsa, \
+                         ecdsa-sha2-nistp256/384/521 or a security-key type); options are not \
+                         accepted"
+                    }
+                    op::AddRequestError::InvalidKey(op::KeyLineError::CommentTooLong) => {
+                        "the key comment must be printable ASCII of at most 256 bytes"
+                    }
+                    op::AddRequestError::InvalidKey(_) => {
+                        "public-key must be one line: type, base64 key and an optional comment"
+                    }
+                    _ => "request-id or idempotency-key is invalid",
+                };
+                return Ok(Response::failure(
+                    OPERATION,
+                    ErrorCode::InvalidInput,
+                    message,
+                ));
+            }
+        };
+        authorized_keys_run(OPERATION, |ctx| {
+            op::execute_add(ctx, &request, &CancellationToken::default())
+                .map(|v| serde_json::to_value(v).expect("result serializes"))
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (user, public_key, request_id, key);
+        Ok(Response::failure(
+            OPERATION,
+            ErrorCode::UnsupportedPlatform,
+            "authorized_keys management requires a Unix host",
+        ))
+    }
+}
+
+/// Loads the engine config and state root and runs one authorized_keys
+/// operation, mapping its outcome to the protocol response.
+#[cfg(unix)]
+fn authorized_keys_run(
+    operation: &'static str,
+    run: impl FnOnce(
+        &crate::ssh_authorized_keys::Context<'_>,
+    ) -> Result<serde_json::Value, crate::ssh_authorized_keys::Error>,
+) -> Result<Response, ResponseBuildError> {
+    use crate::{config::EngineConfig, filesystem::ManagedRoot, ssh_authorized_keys as op};
+    let Ok(config) = EngineConfig::load_root_owned(std::path::Path::new(CONFIG_PATH)) else {
+        return Ok(Response::failure(
+            operation,
+            ErrorCode::Internal,
+            crate::commands::CONFIG_UNAVAILABLE_MESSAGE,
+        ));
+    };
+    let Ok(state) = ManagedRoot::open(&config.state_root) else {
+        return Ok(Response::failure(
+            operation,
+            ErrorCode::Internal,
+            "engine state root is unavailable",
+        ));
+    };
+    let ctx = op::Context {
+        engine_state: &state,
+        passwd_file: std::path::Path::new(op::PASSWD_FILE),
+    };
+    match run(&ctx) {
+        Ok(v) | Err(op::Error::PostCommit(v)) => Response::success(operation, v),
+        Err(e) => {
+            let (code, message) = e.protocol();
+            Ok(Response::failure(operation, code, &message))
+        }
     }
 }
 

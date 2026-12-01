@@ -224,6 +224,20 @@ pub enum SystemCommand {
         #[arg(long = "idempotency-key")]
         idempotency_key: Option<String>,
     },
+    /// Add one public key (`type base64 [comment]`, no options) to a local
+    /// account's `~/.ssh/authorized_keys`, creating `.ssh` (0700) and the
+    /// file (0600) owned by the account when missing. A key already there is
+    /// left as it is.
+    AddAuthorizedKey {
+        #[arg(long)]
+        user: String,
+        #[arg(long = "public-key")]
+        public_key: String,
+        #[arg(long = "request-id")]
+        request_id: String,
+        #[arg(long = "idempotency-key")]
+        idempotency_key: Option<String>,
+    },
     /// Disable and remove the managed `/swapfile` and its fstab entry.
     DeleteSwap {
         #[arg(long = "request-id")]
@@ -265,6 +279,7 @@ impl SystemCommand {
             Self::UpdatesApply { .. } => "system.updatesApply",
             Self::DeleteSwap { .. } => "system.deleteSwap",
             Self::RemoveAuthorizedKey { .. } => "system.removeAuthorizedKey",
+            Self::AddAuthorizedKey { .. } => "system.addAuthorizedKey",
             Self::ResizeSwap { .. } => "system.resizeSwap",
         }
     }
