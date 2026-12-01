@@ -129,6 +129,8 @@ pub mod site_probe;
 pub mod site_reconcile;
 pub mod site_root;
 #[cfg(unix)]
+pub mod ssh_authorized_keys;
+#[cfg(unix)]
 pub mod stack_deploy;
 pub mod stack_service;
 #[cfg(unix)]

@@ -264,6 +264,7 @@ pub const OPERATIONS: &[&str] = &[
     "system.installDocker",
     "system.startDocker",
     "system.signalProcess",
+    "system.removeAuthorizedKey",
     "system.updatesStatus",
     "system.updatesCheck",
     "system.updatesApply",
