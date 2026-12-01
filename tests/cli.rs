@@ -255,6 +255,10 @@ fn capabilities_describe_only_implemented_operations() {
         ])
     );
     assert_eq!(response["result"]["features"]["mutations"], true);
+    assert_eq!(
+        response["result"]["features"]["panelStateBackupJobs"],
+        cfg!(unix)
+    );
     assert_eq!(response["result"]["features"]["changeLog"], cfg!(unix));
     assert_eq!(
         response["result"]["features"]["adminLoginCms"],

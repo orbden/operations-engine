@@ -260,6 +260,18 @@ leaves both and a retry finishes). Retiring a site that has no document answers
 once it is 180 days old; there is no timer because the engine is not a daemon,
 and a document that cannot be read is never removed.
 
+### Backup jobs in the server settings
+
+`settings.backupJobs` of the server document is a map from a stable job id (chosen by
+the panel, `[A-Za-z0-9][A-Za-z0-9._-]*`, at most 64) to one remote backup job: `name`,
+`jobType` (`db` or `files`), optional `dbType` (`mariadb`/`postgres`), `database`,
+absolute `path` and `excludePatterns`, `remoteName` (an rclone remote's name only),
+`bucket`, `prefix`, `schedule` (five cron fields), `localRetentionDays` and
+`remoteRetentionDays` (at most 3650) and `enabled`. At most 100 jobs; the cloud
+credentials are never part of a job. `capabilities` advertises it as
+`features.panelStateBackupJobs`; an engine without it rejects the key, so clients
+send `backupJobs` only when the feature is `true`.
+
 ### Per-user settings and configuration history
 
 `panel-state get --scope user --user <name>` and a `put` request with

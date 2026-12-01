@@ -46,6 +46,10 @@ struct Features {
     /// `wordpress.rotateDebugLog` accepts `--compress` (gzip of the rotated
     /// copy). An engine without this field rejects the flag.
     debug_log_gzip: bool,
+    /// `panelState.put` accepts `backupJobs` in the server settings. An
+    /// engine without this field rejects the key, so clients send it only when
+    /// this is true.
+    panel_state_backup_jobs: bool,
     content_recovery_evidence: bool,
     /// The sensitive-path catalog `ingress.applyAdminPaths` accepts, per site
     /// kind. Absent on an engine without the operation.
@@ -334,6 +338,7 @@ pub fn run() -> Result<Response, ResponseBuildError> {
                 drupal_watchdog_site: true,
                 drupal_update_site: true,
                 debug_log_gzip: true,
+                panel_state_backup_jobs: cfg!(unix),
                 content_recovery_evidence: true,
                 admin_paths: admin_paths_catalog(),
                 admin_paths_combined: true,
