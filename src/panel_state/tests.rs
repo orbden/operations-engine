@@ -139,14 +139,20 @@ fn server_settings_are_bounded_and_secret_free() {
 
 #[test]
 fn query_scopes_are_a_closed_set() {
-    assert!(matches!(Query::parse("index", None), Ok(Query::Index)));
-    assert!(matches!(Query::parse("server", None), Ok(Query::Server)));
     assert!(matches!(
-        Query::parse("site", Some(SITE)),
+        Query::parse("index", None, None),
+        Ok(Query::Index)
+    ));
+    assert!(matches!(
+        Query::parse("server", None, None),
+        Ok(Query::Server)
+    ));
+    assert!(matches!(
+        Query::parse("site", Some(SITE), None),
         Ok(Query::Site(_))
     ));
     assert!(matches!(
-        Query::parse("retired", Some(SITE)),
+        Query::parse("retired", Some(SITE), None),
         Ok(Query::Retired(_))
     ));
     for (scope, id) in [
@@ -156,7 +162,7 @@ fn query_scopes_are_a_closed_set() {
         ("server", Some(SITE)),
         ("all", None),
     ] {
-        assert!(Query::parse(scope, id).is_err(), "{scope} {id:?}");
+        assert!(Query::parse(scope, id, None).is_err(), "{scope} {id:?}");
     }
 }
 
@@ -455,4 +461,154 @@ fn a_large_allowed_document_is_stored_and_one_over_the_limit_is_refused_not_cut(
         PanelStateError::TooLarge
     );
     assert!(!get(&root, &Query::Server, 0).unwrap().found);
+}
+
+// ------------------------------------------------------------------ users
+
+fn put_user(
+    root: &ManagedRoot,
+    user: &str,
+    expected: u64,
+    settings: &str,
+    n: u32,
+    now: u64,
+) -> Result<WriteOutcome, PanelStateError> {
+    let request = PutRequest::parse(&format!(
+        r#"{{"scope":"user","user":"{user}","expectedRevision":{expected},"settings":{settings}}}"#
+    ))
+    .unwrap();
+    put(root, &request, &rid(n), now)
+}
+
+#[test]
+fn user_settings_accept_the_documented_shape_and_reject_the_rest() {
+    let parse = |user: &str, settings: &str| {
+        PutRequest::parse(&format!(
+            r#"{{"scope":"user","user":"{user}","expectedRevision":0,"settings":{settings}}}"#
+        ))
+    };
+    assert!(parse("deploy", "{}").is_ok());
+    assert!(parse(
+        "ops.user-1",
+        r#"{"aiDiagnosticsMaxBundleKb":512,"aiDiagnosticsMaxOutputKb":256,"wpPluginFreshnessCheck":true}"#
+    )
+    .is_ok());
+    for (user, settings, name) in [
+        ("Root", "{}", "uppercase user"),
+        ("", "{}", "empty user"),
+        ("1abc", "{}", "digit first"),
+        ("a b", "{}", "space in user"),
+        ("a/b", "{}", "slash in user"),
+        ("../x", "{}", "traversal"),
+        (&"a".repeat(33), "{}", "long user"),
+        ("deploy", r#"{"aiDiagnosticsMaxBundleKb":0}"#, "zero limit"),
+        (
+            "deploy",
+            r#"{"aiDiagnosticsMaxOutputKb":65537}"#,
+            "limit too high",
+        ),
+        (
+            "deploy",
+            r#"{"aiDiagnosticsMaxBundleKb":-1}"#,
+            "negative limit",
+        ),
+        (
+            "deploy",
+            r#"{"wpPluginFreshnessCheck":"yes"}"#,
+            "text for a flag",
+        ),
+        ("deploy", r#"{"other":1}"#, "unknown field"),
+    ] {
+        assert!(parse(user, settings).is_err(), "{name} must be rejected");
+    }
+}
+
+#[test]
+fn user_documents_round_trip_conflict_and_appear_in_the_index() {
+    let (directory, root) = state();
+    assert!(!get(&root, &Query::User("deploy".into()), 0).unwrap().found);
+    let first = put_user(
+        &root,
+        "deploy",
+        0,
+        r#"{"wpPluginFreshnessCheck":true}"#,
+        1,
+        100,
+    )
+    .unwrap();
+    assert_eq!(first.revision, 1);
+    assert_eq!(
+        put_user(&root, "deploy", 0, "{}", 2, 110).unwrap_err(),
+        PanelStateError::Conflict {
+            current_revision: 1
+        }
+    );
+    put_user(
+        &root,
+        "deploy",
+        1,
+        r#"{"aiDiagnosticsMaxBundleKb":64}"#,
+        3,
+        120,
+    )
+    .unwrap();
+    put_user(&root, "other", 0, "{}", 4, 130).unwrap();
+    let stored = doc(&root, Query::User("deploy".into())).unwrap();
+    assert_eq!(stored["revision"], 2);
+    assert_eq!(stored["settings"]["aiDiagnosticsMaxBundleKb"], 64);
+    // One user's document never shows up for another.
+    assert_eq!(
+        doc(&root, Query::User("other".into())).unwrap()["revision"],
+        1
+    );
+    let index = doc(&root, Query::Index).unwrap();
+    let users: Vec<_> = index["users"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|u| u["user"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(users, ["deploy", "other"]);
+    let mode = |path: &str| {
+        std::fs::metadata(directory.path().join(path))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777
+    };
+    assert_eq!(mode("panel-state/users"), 0o700);
+    assert_eq!(mode("panel-state/users/deploy.json"), 0o600);
+    // A replay writes nothing.
+    assert!(
+        put_user(
+            &root,
+            "deploy",
+            1,
+            r#"{"aiDiagnosticsMaxBundleKb":64}"#,
+            3,
+            999
+        )
+        .unwrap()
+        .replayed
+    );
+}
+
+#[test]
+fn the_user_query_is_closed() {
+    assert!(matches!(
+        Query::parse("user", None, Some("deploy")),
+        Ok(Query::User(_))
+    ));
+    for (scope, site, user) in [
+        ("user", None, None),
+        ("user", None, Some("Bad")),
+        ("user", Some(SITE), Some("deploy")),
+        ("site", Some(SITE), Some("deploy")),
+        ("server", None, Some("deploy")),
+    ] {
+        assert!(
+            Query::parse(scope, site, user).is_err(),
+            "{scope} {site:?} {user:?}"
+        );
+    }
 }

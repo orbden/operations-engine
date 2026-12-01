@@ -32,6 +32,7 @@ mod unix {
         panel_state::{
             self, GET_OPERATION, MAX_DOCUMENT_BYTES, PUT_OPERATION, PanelStateError, PutRequest,
             Query, RETIRE_OPERATION,
+            history::{self, AppendRequest, ListRequest},
         },
         site::SiteId,
         transaction::{IdempotencyKey, RequestId},
@@ -39,7 +40,22 @@ mod unix {
 
     pub fn run(command: PanelStateCommand) -> Result<Response, ResponseBuildError> {
         match command {
-            PanelStateCommand::Get { scope, site_id } => get(&scope, site_id.as_deref()),
+            PanelStateCommand::Get {
+                scope,
+                site_id,
+                user,
+            } => get(&scope, site_id.as_deref(), user.as_deref()),
+            PanelStateCommand::HistoryList {
+                user,
+                kind,
+                key,
+                limit,
+            } => history_list(&user, &kind, key.as_deref(), limit),
+            PanelStateCommand::HistoryAppend {
+                request_file,
+                request_id,
+                idempotency_key,
+            } => history_append(&request_file, &request_id, idempotency_key.as_deref()),
             PanelStateCommand::Put {
                 request_file,
                 request_id,
@@ -109,8 +125,12 @@ mod unix {
         Ok(id)
     }
 
-    fn get(scope: &str, site_id: Option<&str>) -> Result<Response, ResponseBuildError> {
-        let query = match Query::parse(scope, site_id) {
+    fn get(
+        scope: &str,
+        site_id: Option<&str>,
+        user: Option<&str>,
+    ) -> Result<Response, ResponseBuildError> {
+        let query = match Query::parse(scope, site_id, user) {
             Ok(query) => query,
             Err(rejected) => return invalid(GET_OPERATION, rejected.message()),
         };
@@ -175,6 +195,57 @@ mod unix {
         match panel_state::retire(&state, &site, &request_id, crate::clock::unix_now_secs()) {
             Ok(outcome) => Response::success(RETIRE_OPERATION, outcome),
             Err(error) => Ok(failure(RETIRE_OPERATION, error)),
+        }
+    }
+
+    fn history_list(
+        user: &str,
+        kind: &str,
+        key: Option<&str>,
+        limit: Option<usize>,
+    ) -> Result<Response, ResponseBuildError> {
+        let request = match ListRequest::parse(user, kind, key, limit) {
+            Ok(request) => request,
+            Err(rejected) => return invalid(history::LIST_OPERATION, rejected.message()),
+        };
+        let state = match state_root(history::LIST_OPERATION) {
+            Ok(state) => state,
+            Err(response) => return Ok(response),
+        };
+        match history::list(&state, &request) {
+            Ok(outcome) => Response::success(history::LIST_OPERATION, outcome),
+            Err(error) => Ok(failure(history::LIST_OPERATION, error)),
+        }
+    }
+
+    fn history_append(
+        path: &std::path::Path,
+        request_id: &str,
+        key: Option<&str>,
+    ) -> Result<Response, ResponseBuildError> {
+        if let Err(response) = identity(history::APPEND_OPERATION, request_id, key) {
+            return response;
+        }
+        let json = match read_root_owned_content_file_bounded(path, history::MAX_FILE_BYTES) {
+            Ok(json) => json,
+            Err(_) => {
+                return invalid(
+                    history::APPEND_OPERATION,
+                    "request-file must be a root-owned regular file within the size limit",
+                );
+            }
+        };
+        let request = match AppendRequest::parse(&json) {
+            Ok(request) => request,
+            Err(rejected) => return invalid(history::APPEND_OPERATION, rejected.message()),
+        };
+        let state = match state_root(history::APPEND_OPERATION) {
+            Ok(state) => state,
+            Err(response) => return Ok(response),
+        };
+        match history::append(&state, &request) {
+            Ok(outcome) => Response::success(history::APPEND_OPERATION, outcome),
+            Err(error) => Ok(failure(history::APPEND_OPERATION, error)),
         }
     }
 }
