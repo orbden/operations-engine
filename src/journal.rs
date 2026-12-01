@@ -40,8 +40,7 @@
 
 use std::{
     io::{self, Read, Seek, SeekFrom, Write},
-    os::fd::AsRawFd,
-    time::{Duration, Instant, UNIX_EPOCH},
+    time::{Duration, UNIX_EPOCH},
 };
 
 use serde::{Deserialize, Serialize};
@@ -337,7 +336,7 @@ fn longest_opaque_run(value: &str) -> usize {
     longest
 }
 
-const SECRET_WORDS: &[&str] = &[
+pub(crate) const SECRET_WORDS: &[&str] = &[
     "password",
     "passwd",
     "passphrase",
@@ -503,37 +502,11 @@ fn rotated_segments(dir: &ManagedRoot) -> io::Result<Vec<(u64, String)>> {
     Ok(segments)
 }
 
-struct LockGuard(std::fs::File);
-
-impl Drop for LockGuard {
-    fn drop(&mut self) {
-        // SAFETY: the descriptor is open until this returns.
-        unsafe {
-            libc::flock(self.0.as_raw_fd(), libc::LOCK_UN);
-        }
-    }
-}
-
-fn lock(dir: &ManagedRoot) -> Result<LockGuard, JournalError> {
-    create_private(dir, &rel(LOCK))?;
-    let file = dir
-        .open_or_create_file(&rel(LOCK))
-        .map_err(|_| JournalError::Io)?;
-    let started = Instant::now();
-    loop {
-        // SAFETY: the descriptor is open for the duration of the call.
-        let result = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-        if result == 0 {
-            return Ok(LockGuard(file));
-        }
-        if io::Error::last_os_error().kind() != io::ErrorKind::WouldBlock {
-            return Err(JournalError::Io);
-        }
-        if started.elapsed() >= LOCK_WAIT {
-            return Err(JournalError::Busy);
-        }
-        std::thread::sleep(Duration::from_millis(5));
-    }
+fn lock(dir: &ManagedRoot) -> Result<crate::dir_lock::DirLock, JournalError> {
+    crate::dir_lock::acquire(dir, LOCK, LOCK_WAIT).map_err(|error| match error {
+        crate::dir_lock::LockError::Busy => JournalError::Busy,
+        crate::dir_lock::LockError::Io => JournalError::Io,
+    })
 }
 
 /// Creates `path` with mode 0600 when missing and makes sure an existing

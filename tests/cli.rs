@@ -246,7 +246,10 @@ fn capabilities_describe_only_implemented_operations() {
             "site.changeLog.append",
             "site.changeLog.list",
             "site.adminUsers",
-            "site.adminLogin"
+            "site.adminLogin",
+            "panelState.get",
+            "panelState.put",
+            "panelState.retire"
         ])
     );
     assert_eq!(response["result"]["features"]["mutations"], true);
@@ -692,5 +695,89 @@ fn prune_releases_rejects_an_invalid_site_and_a_traversal_name_before_touching_a
         assert_eq!(response["ok"], false);
         assert_eq!(response["error"]["code"], "INVALID_INPUT");
         assert_eq!(response["error"]["message"], message);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn panel_state_rejects_bad_input_before_touching_state() {
+    const ID: &str = "123e4567-e89b-12d3-a456-426614174000";
+    const SITE: &str = "223e4567-e89b-12d3-a456-426614174000";
+    let cases: Vec<(Vec<&str>, &str, &str)> = vec![
+        (
+            vec!["panel-state", "get", "--scope", "everything"],
+            "panelState.get",
+            "scope must be index, server, site or retired",
+        ),
+        (
+            vec!["panel-state", "get", "--scope", "site"],
+            "panelState.get",
+            "site-id is required for this scope",
+        ),
+        (
+            vec!["panel-state", "get", "--scope", "site", "--site-id", "nope"],
+            "panelState.get",
+            "site-id is invalid",
+        ),
+        (
+            vec!["panel-state", "get", "--scope", "server", "--site-id", SITE],
+            "panelState.get",
+            "site-id is not valid for this scope",
+        ),
+        (
+            vec![
+                "panel-state",
+                "put",
+                "--request-file",
+                "/nonexistent",
+                "--request-id",
+                "x",
+            ],
+            "panelState.put",
+            "request-id is not a canonical UUID",
+        ),
+        (
+            vec![
+                "panel-state",
+                "put",
+                "--request-file",
+                "/nonexistent",
+                "--request-id",
+                ID,
+            ],
+            "panelState.put",
+            "request-file must be a root-owned regular file within the size limit",
+        ),
+        (
+            vec![
+                "panel-state",
+                "retire",
+                "--site-id",
+                "nope",
+                "--request-id",
+                ID,
+            ],
+            "panelState.retire",
+            "site-id is invalid",
+        ),
+        (
+            vec![
+                "panel-state",
+                "retire",
+                "--site-id",
+                SITE,
+                "--request-id",
+                "x",
+            ],
+            "panelState.retire",
+            "request-id is not a canonical UUID",
+        ),
+    ];
+    for (args, operation, message) in cases {
+        let response = journal_failure(&args);
+        assert_eq!(response["operation"], operation, "{args:?}");
+        assert_eq!(response["ok"], false, "{args:?}");
+        assert_eq!(response["error"]["code"], "INVALID_INPUT", "{args:?}");
+        assert_eq!(response["error"]["message"], message, "{args:?}");
     }
 }
