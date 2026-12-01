@@ -193,6 +193,103 @@ pub struct ServerSettings {
     pub ai_policy: Option<Value>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub service_configs: BTreeMap<String, Value>,
+    /// The panel's remote backup jobs, keyed by a stable id the panel
+    /// generates. The cloud credentials they use are not part of a job.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub backup_jobs: BTreeMap<String, BackupJob>,
+}
+
+/// One remote backup job as the panel records it.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct BackupJob {
+    pub name: String,
+    /// `db` or `files`.
+    pub job_type: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub db_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub database: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    #[serde(default)]
+    pub exclude_patterns: Vec<String>,
+    /// The rclone remote's name (a section header), never its credentials.
+    pub remote_name: String,
+    pub bucket: String,
+    pub prefix: String,
+    /// Five cron fields.
+    pub schedule: String,
+    pub local_retention_days: u32,
+    pub remote_retention_days: u32,
+    pub enabled: bool,
+}
+
+impl BackupJob {
+    fn validate(&self) -> Result<(), Rejected> {
+        if self.name.is_empty() || !plain_text(&self.name, 128, false) {
+            return reject("a backup job name is invalid");
+        }
+        if !matches!(self.job_type.as_str(), "db" | "files") {
+            return reject("a backup job type must be db or files");
+        }
+        if let Some(kind) = &self.db_type {
+            if !matches!(kind.as_str(), "mariadb" | "postgres") {
+                return reject("a backup job database type is invalid");
+            }
+        }
+        if let Some(database) = &self.database {
+            if !charset_ok(database, 64, name_first, name_rest) {
+                return reject("a backup job database name is invalid");
+            }
+        }
+        if let Some(path) = &self.path {
+            if !path.starts_with('/') || path.is_empty() || !plain_text(path, 512, false) {
+                return reject("a backup job path must be absolute plain text");
+            }
+        }
+        if self.exclude_patterns.len() > 50
+            || self
+                .exclude_patterns
+                .iter()
+                .any(|pattern| pattern.is_empty() || !plain_text(pattern, 256, false))
+        {
+            return reject("a backup job has invalid exclude patterns");
+        }
+        if !charset_ok(
+            &self.remote_name,
+            64,
+            |b| b.is_ascii_alphanumeric() || b == b'_',
+            |b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'),
+        ) {
+            return reject("a backup job remote name is invalid");
+        }
+        if !charset_ok(
+            &self.bucket,
+            63,
+            |b| b.is_ascii_alphanumeric(),
+            |b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'),
+        ) {
+            return reject("a backup job bucket is invalid");
+        }
+        if !plain_text(&self.prefix, 255, false) {
+            return reject("a backup job prefix is invalid");
+        }
+        let fields = self.schedule.split(' ').count();
+        if fields != 5
+            || self.schedule.len() > 64
+            || !self
+                .schedule
+                .bytes()
+                .all(|b| b.is_ascii_digit() || matches!(b, b'*' | b'/' | b',' | b'-' | b' '))
+        {
+            return reject("a backup job schedule must be five cron fields");
+        }
+        if self.local_retention_days > 3650 || self.remote_retention_days > 3650 {
+            return reject("a backup job retention is at most 3650 days");
+        }
+        Ok(())
+    }
 }
 
 /// Preferences of one SSH user on this server. The user name is a label the
@@ -427,6 +524,15 @@ impl ServerSettings {
                 return reject("a service name is invalid");
             }
             bounded_json(value, 0, &mut nodes)?;
+        }
+        if self.backup_jobs.len() > 100 {
+            return reject("backupJobs has too many jobs");
+        }
+        for (id, job) in &self.backup_jobs {
+            if !charset_ok(id, 64, token_first, token_rest) {
+                return reject("a backup job id is invalid");
+            }
+            job.validate()?;
         }
         Ok(())
     }

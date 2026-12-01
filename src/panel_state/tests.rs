@@ -612,3 +612,119 @@ fn the_user_query_is_closed() {
         );
     }
 }
+
+// ------------------------------------------------------------ backup jobs
+
+fn job(extra: &str) -> String {
+    format!(
+        r#"{{"name":"nightly","jobType":"db","dbType":"mariadb","database":"shop","remoteName":"r2","bucket":"my-backups","prefix":"backups","schedule":"0 2 * * *","localRetentionDays":7,"remoteRetentionDays":30,"enabled":true{extra}}}"#
+    )
+}
+
+fn server_with_job(job: &str) -> Result<PutRequest, Rejected> {
+    PutRequest::parse(&format!(
+        r#"{{"scope":"server","expectedRevision":0,"settings":{{"backupJobs":{{"4f1c0b0e-2d0a-4b53-9c0e-0a1b2c3d4e5f":{job}}}}}}}"#
+    ))
+}
+
+#[test]
+fn backup_jobs_accept_the_documented_shape() {
+    assert!(server_with_job(&job("")).is_ok());
+    assert!(
+        server_with_job(&job(
+            r#","path":"/var/www/a.com","excludePatterns":["*.log","cache/"]"#
+        ))
+        .is_ok()
+    );
+}
+
+#[test]
+fn backup_jobs_reject_each_bad_field() {
+    for (extra, name) in [
+        (r#","extra":1"#, "unknown field"),
+        (r#","path":"relative""#, "relative path"),
+        (r#","path":"/a\nb""#, "newline in path"),
+        (r#","excludePatterns":[""]"#, "empty pattern"),
+        (r#","dbType":"oracle""#, "database type"),
+    ] {
+        assert!(
+            server_with_job(&job(extra)).is_err(),
+            "{name} must be rejected"
+        );
+    }
+    for (from, to, name) in [
+        (r#""name":"nightly""#, r#""name":"""#, "empty name"),
+        (r#""jobType":"db""#, r#""jobType":"cron""#, "job type"),
+        (
+            r#""database":"shop""#,
+            r#""database":"a b""#,
+            "database name",
+        ),
+        (
+            r#""remoteName":"r2""#,
+            r#""remoteName":"r 2""#,
+            "remote name",
+        ),
+        (
+            r#""remoteName":"r2""#,
+            r#""remoteName":"-r2""#,
+            "remote name dash",
+        ),
+        (r#""bucket":"my-backups""#, r#""bucket":"a/b""#, "bucket"),
+        (
+            r#""schedule":"0 2 * * *""#,
+            r#""schedule":"0 2 * *""#,
+            "four cron fields",
+        ),
+        (
+            r#""schedule":"0 2 * * *""#,
+            r#""schedule":"0 2 * * *; rm""#,
+            "shell in schedule",
+        ),
+        (
+            r#""localRetentionDays":7"#,
+            r#""localRetentionDays":3651"#,
+            "retention",
+        ),
+        (
+            r#""localRetentionDays":7"#,
+            r#""localRetentionDays":-1"#,
+            "negative retention",
+        ),
+        (r#""enabled":true"#, r#""enabled":1"#, "number for a flag"),
+    ] {
+        let bad = job("").replacen(from, to, 1);
+        assert_ne!(bad, job(""), "{name}: the case must change the job");
+        assert!(server_with_job(&bad).is_err(), "{name} must be rejected");
+    }
+    let id = |id: &str| {
+        PutRequest::parse(&format!(
+            r#"{{"scope":"server","expectedRevision":0,"settings":{{"backupJobs":{{"{id}":{}}}}}}}"#,
+            job("")
+        ))
+    };
+    assert!(id("a/b").is_err());
+    assert!(id("").is_err());
+    let many: String = (0..101)
+        .map(|n| format!(r#""j{n}":{}"#, job("")))
+        .collect::<Vec<_>>()
+        .join(",");
+    assert!(
+        PutRequest::parse(&format!(
+            r#"{{"scope":"server","expectedRevision":0,"settings":{{"backupJobs":{{{many}}}}}}}"#
+        ))
+        .is_err()
+    );
+}
+
+#[test]
+fn backup_jobs_round_trip_through_the_server_document() {
+    let (_directory, root) = state();
+    let request = server_with_job(&job(r#","path":"/var/www/a.com""#)).unwrap();
+    put(&root, &request, &rid(1), 100).unwrap();
+    let stored = doc(&root, Query::Server).unwrap();
+    let job = &stored["settings"]["backupJobs"]["4f1c0b0e-2d0a-4b53-9c0e-0a1b2c3d4e5f"];
+    assert_eq!(job["remoteName"], "r2");
+    assert_eq!(job["path"], "/var/www/a.com");
+    assert_eq!(job["enabled"], true);
+}
