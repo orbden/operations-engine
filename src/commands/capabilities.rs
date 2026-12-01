@@ -306,6 +306,9 @@ pub const OPERATIONS: &[&str] = &[
     "site.changeLog.list",
     "site.adminUsers",
     "site.adminLogin",
+    "panelState.get",
+    "panelState.put",
+    "panelState.retire",
 ];
 
 /// CMS kinds the one-time admin login supports.

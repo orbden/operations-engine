@@ -46,6 +46,8 @@ pub mod deploy;
 #[cfg(unix)]
 pub mod deployment_recovery;
 #[cfg(unix)]
+mod dir_lock;
+#[cfg(unix)]
 pub mod docker_container;
 #[cfg(unix)]
 pub mod docker_prune;
@@ -81,6 +83,8 @@ pub mod node_build;
 pub mod node_ingress;
 pub(crate) mod node_pm;
 pub mod operation_status;
+#[cfg(unix)]
+pub mod panel_state;
 pub mod permissions;
 pub mod pg_drop;
 pub mod pg_provision;
@@ -211,6 +215,7 @@ pub fn execute(cli: Cli) -> Response {
         Command::System { command } => commands::system::run(command),
         Command::Stack { command } => commands::stack::run(command),
         Command::Journal { command } => commands::journal::run(command),
+        Command::PanelState { command } => commands::panel_state::run(command),
     };
 
     let response = response.unwrap_or_else(|error| internal_error(operation, error));

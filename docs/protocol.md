@@ -203,6 +203,63 @@ suggesting recovery. Optional recovery-action probes read at most 16 KiB from
 a regular checkpoint or creation journal; oversized metadata never advertises
 a recovery action.
 
+## `panelState.get`, `panelState.put`, `panelState.retire`
+
+The panel's non-secret settings live on the server, so a second computer sees
+them. The server is the source of truth; the panel keeps a cache. The engine
+stores the documents and enforces their shape; it never interprets a setting.
+Check `capabilities.operations` for `panelState.*` first: an engine without it
+has no settings store and the panel must say so, not fall back to local-only
+writes.
+
+Storage, below the state root (directories `0700`, files `0600`):
+
+```text
+panel-state/
+  panel-state.lock       serializes every call
+  server.json            settings of the server
+  sites/<siteId>.json    settings of one site
+  retired/<siteId>.json  a retired site, kept 180 days
+  index.json             derived list that links all of them
+```
+
+Every document is `{schemaVersion, revision, updatedAt, lastRequestId,
+retiredAt?, settings}`. A document with another `schemaVersion`, or one that is
+not valid JSON, is **unknown**: `get` and `put` fail (`INTERNAL`, "its state is
+unknown") and the engine neither guesses nor overwrites it.
+
+`panel-state get --scope index|server|site|retired [--site-id <uuid>]` is
+read-only. The index (`sites`, `retired` with `purgeAfter`, `server`,
+`unreadable`) is recomputed from the files on every read, so a torn write never
+makes it lie. Anything else answers `{found, document}`.
+
+`panel-state put --request-file <path> --request-id <uuid>` takes a root-owned
+request document of at most 128 KiB:
+
+```json
+{"scope": "site", "siteId": "<uuid>", "expectedRevision": 0, "settings": {"domain": "example.com"}}
+{"scope": "server", "expectedRevision": 3, "settings": {"aiPolicy": {"enabled": true}}}
+```
+
+`expectedRevision` is the revision the client read (0 when the document must
+not exist). A different stored revision fails with `CONFLICT` and writes
+nothing; the client re-reads and shows both versions, the engine never merges.
+The same request id again returns the recorded `{revision, updatedAt}` with
+`replayed: true`. Site settings are a closed shape (`domain`, `environment`,
+`notes`, `database`, `nodeDeploy`, `smokeUrls`, `valkeySlot`); server settings
+allow `resourceAlerts`, `aiPolicy` and `serviceConfigs` as bounded JSON. An
+unknown field, an over-long value, a secret-looking name (`password`, `token`,
+`database_url` and the other words the journal refuses) or a stored document
+over 128 KiB is refused, never rewritten or cut. A site `put` also removes that
+site's retired copy.
+
+`panel-state retire --site-id <uuid> --request-id <uuid>` moves a site document
+to `retired/` (written first, then the active file removed, so an interruption
+leaves both and a retry finishes). Retiring a site that has no document answers
+`retired: false`. A retired document is removed by the next `put` or `retire`
+once it is 180 days old; there is no timer because the engine is not a daemon,
+and a document that cannot be read is never removed.
+
 ## `site.changeLog.append`, `site.changeLog.list`
 
 The change journal answers "who changed what on which site, when, with which

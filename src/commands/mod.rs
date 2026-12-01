@@ -18,6 +18,7 @@ pub mod meilisearch;
 pub mod nextcloud;
 pub mod node;
 pub mod operation;
+pub mod panel_state;
 pub mod permissions;
 pub mod runtime_config;
 #[cfg(unix)]

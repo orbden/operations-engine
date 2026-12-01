@@ -174,6 +174,14 @@ pub enum Command {
         #[command(subcommand)]
         command: JournalCommand,
     },
+
+    /// The panel's non-secret settings, kept on the server so a second
+    /// computer sees them.
+    #[command(name = "panel-state")]
+    PanelState {
+        #[command(subcommand)]
+        command: PanelStateCommand,
+    },
 }
 
 impl Command {
@@ -206,6 +214,7 @@ impl Command {
             Self::System { command } => command.operation(),
             Self::Stack { command } => command.operation(),
             Self::Journal { command } => command.operation(),
+            Self::PanelState { command } => command.operation(),
         }
     }
 }
@@ -282,6 +291,47 @@ impl JournalCommand {
         match self {
             Self::Append { .. } => "site.changeLog.append",
             Self::List { .. } => "site.changeLog.list",
+        }
+    }
+}
+
+#[derive(Debug, Subcommand)]
+pub enum PanelStateCommand {
+    /// Read one settings document, or the index of all of them (read-only).
+    Get {
+        /// `index`, `server`, `site` or `retired`.
+        #[arg(long)]
+        scope: String,
+        /// The site, for `site` and `retired`.
+        #[arg(long = "site-id")]
+        site_id: Option<String>,
+    },
+    /// Write one settings document if its revision is the expected one.
+    Put {
+        #[arg(long = "request-file")]
+        request_file: PathBuf,
+        #[arg(long = "request-id")]
+        request_id: String,
+        #[arg(long = "idempotency-key")]
+        idempotency_key: Option<String>,
+    },
+    /// Move a site's settings aside; they are kept 180 days, then removed.
+    Retire {
+        #[arg(long = "site-id")]
+        site_id: String,
+        #[arg(long = "request-id")]
+        request_id: String,
+        #[arg(long = "idempotency-key")]
+        idempotency_key: Option<String>,
+    },
+}
+
+impl PanelStateCommand {
+    pub const fn operation(&self) -> &'static str {
+        match self {
+            Self::Get { .. } => "panelState.get",
+            Self::Put { .. } => "panelState.put",
+            Self::Retire { .. } => "panelState.retire",
         }
     }
 }

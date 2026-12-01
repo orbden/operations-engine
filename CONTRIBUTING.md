@@ -48,6 +48,7 @@ with a test instead of making a copy.
 | Generated secret text | `random_alnum` | `src/util.rs` |
 | Generated text from a given byte source (tests with fixed bytes) | `random_alnum_from` | `src/util.rs` |
 | PHP single-quoted literal | `php_single_quote` | `src/util.rs` |
+| Exclusive `flock` on a private file in a managed directory | `acquire`, `DirLock` | `src/dir_lock.rs` |
 | Cut text at a byte limit on a char boundary | `truncate_utf8_head`, `truncate_utf8_tail` | `src/util.rs` |
 | Refuse an oversized input without buffering it | `read_bounded` | `src/util.rs` |
 | First/rest character-class loop of a validator | `charset_ok` | `src/util.rs` |
