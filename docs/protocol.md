@@ -1496,6 +1496,9 @@ idempotency, transaction and audit as for the Drupal actions; the result is
 
 ## `node.build`
 
+An `insufficient_resources` error (a Rust build the server cannot carry, see
+`kind: "rust"` below) means nothing was started.
+
 `node build --request-file <root-owned JSON> --request-id <uuid>
 [--idempotency-key <key>]` builds a Node.js project once, in throw-away
 containers, and keeps the output directory as an engine-owned artifact. The
@@ -1512,6 +1515,31 @@ four plain components; `memoryMb` is 512-8192 (default 2048), `timeoutSecs` is
 directory under its own path (`dist/...`) next to `package.json` and
 the project's lockfile in the artifact, which is the layout `node.deployApp`
 needs, instead of making the artifact the contents of the output directory.
+
+`kind` (default `node`) may be `rust`: a compiled application (Laravel Rust). The
+request then also has `binary` (a Cargo binary name: letters, digits, `_`, `-`;
+required) and `nodeImage` (a digest-pinned Node image for the asset step;
+required when the project has a `package.json`); `image` is the digest-pinned
+Rust image. `script`, `ignoreScripts` and `memoryMb` apply to the asset step
+and `memoryMb` is only a ceiling. `outputDir`, `server` and `timeoutSecs` do
+not apply. The project needs `Cargo.toml` and `Cargo.lock` (the build is
+`--locked`). The staging copy leaves out `target`, `node_modules`, `.git`,
+`.npmrc` and `.env*`. The steps are the asset build (the same install and
+script as above, in the Node image) and one fixed `cargo build --release
+--locked --bin <binary>` (no shell: `env` sets `CARGO_HOME`,
+`CARGO_TARGET_DIR`, `CARGO_BUILD_JOBS`) in the Rust image, in the same sandbox.
+**The limits come from the server, not from the request.** The engine reads
+the memory the server can spare (`MemAvailable` minus the larger of 512 MiB and
+a fifth of the server's memory, kept for the sites, at most 8 GiB), the
+processors (one stays with the sites when there is more than one; one job per
+GiB of memory) and the free disk next to the engine state. The time limit is
+30 minutes at four jobs, longer for fewer (15 to 60 minutes). A server that can
+spare less than 1536 MiB of memory or 4 GiB of disk, or whose numbers cannot be
+read, is refused with `insufficient_resources` and a message that names the
+numbers, before any file is copied or container started; the same request may
+be sent again when the server has room. The artifact holds the binary as `app`
+(mode 0755), `public/`, `resources/` and `storage/` (a mount point, empty if
+the project has none).
 
 The project needs `package.json` and exactly one lockfile (`invalid_input`
 otherwise), and the lockfile names the package manager: `package-lock.json` is
@@ -1552,6 +1580,30 @@ result without building again. Publishing a static artifact is
 `node.build`.
 
 ## `node.deployApp`, `node.appStatus`, `node.restartApp` and `node.removeApp`
+
+`adapter: "laravel-rust"` runs the artifact of a Rust `node.build` (see above):
+the release is the artifact as it is (nothing is installed), the command is
+`./app`, the environment is `SERVER_HOST=0.0.0.0`, `SERVER_PORT=4321`,
+`APP_ENV=production`, `APP_DEBUG=false` (the caller's `env` may override the
+last two; `SERVER_HOST` and `SERVER_PORT` are reserved), and `storage/` of the
+release is the writable data directory (a mount at `/app/storage`). The health
+check asks the application's own port for `healthPath` (default `/up`) and
+needs a 200. Further fields, valid for this adapter only: `migrate` runs
+`./app migrate --force` once in a one-shot container of the new release, after
+the release is prepared and **before** the previous container steps aside, so
+the old application serves during it; a migration that fails stops the deploy
+with nothing else changed, and one that already ran is not undone by a later
+failure. `queue` starts a worker (`./app queue:work`) and `schedule` a
+scheduler (a loop that runs `./app schedule:run` every minute) as containers of
+the same release named `<container>-queue` and `<container>-schedule`; each is
+replaced with the old one kept aside until the deploy commits, restored if it
+fails, and stopped and removed when a deploy no longer asks for it.
+`backendNetwork` starts the containers on the managed stack's data network
+(`wcp_backend`; the deploy is refused with `conflict` when it does not exist)
+and joins the application to its own network, so it reaches its managed
+database. `node.appStatus` adds `queue` and `schedule` (the state of each
+container, `absent`, or null when docker could not be asked), and
+`node.restartApp` and `node.removeApp` act on them too.
 
 One container per Node.js application. `node deploy-app --request-file <root-owned
 JSON> --request-id <uuid> [--idempotency-key <key>]` takes `{domain, projectRoot,

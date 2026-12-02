@@ -99,6 +99,7 @@ pub mod rollback;
 pub mod runtime_config;
 #[cfg(unix)]
 pub mod runtime_patch_status;
+pub mod rust_limits;
 pub mod secret_result;
 pub mod security_affected;
 pub mod security_baseline;

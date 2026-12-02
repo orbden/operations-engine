@@ -80,6 +80,10 @@ pub enum ErrorCode {
     /// The kernel refused an otherwise valid request for lack of privilege
     /// (`EPERM`), e.g. signalling a process the engine may not signal.
     PermissionDenied,
+    /// The server cannot spare the memory, processors or disk the operation
+    /// needs (a Rust build); the message names the numbers. Nothing was
+    /// started, so the same request may be sent again when the server has room.
+    InsufficientResources,
 }
 
 impl ErrorCode {
@@ -106,6 +110,7 @@ impl ErrorCode {
             Self::RollbackIncomplete => "ROLLBACK_INCOMPLETE",
             Self::IngressNotParked => "INGRESS_NOT_PARKED",
             Self::PermissionDenied => "PERMISSION_DENIED",
+            Self::InsufficientResources => "INSUFFICIENT_RESOURCES",
         }
     }
 }

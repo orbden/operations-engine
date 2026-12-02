@@ -1,5 +1,12 @@
 //! `node.build`: one reproducible Node build in a throw-away container.
 //!
+//! With `kind: "rust"` the project is a compiled application (Laravel Rust): an
+//! optional asset step with a Node image, then `cargo build --release --locked`
+//! in a Rust image whose memory, processor and time limits come from the
+//! server (`rust_limits`); a server that cannot spare them is refused before
+//! anything starts. The artifact is the binary as `app` next to `public/`,
+//! `resources/` and `storage/`.
+//!
 //! The project is copied into an engine-private staging directory (without
 //! `node_modules`, `.git`, `.env*` and `.npmrc`, so the build never sees the
 //! site's secrets) and built there by two fixed container runs of a
@@ -93,6 +100,23 @@ struct Plan {
     /// of the output directory, for static publishing.
     #[serde(default)]
     server: bool,
+    /// `node` (default) or `rust`.
+    #[serde(default)]
+    kind: Option<String>,
+    /// Rust only: the digest-pinned Node image of the asset step
+    /// (`npm run build`), needed when the project has a `package.json`.
+    #[serde(default)]
+    node_image: Option<String>,
+    /// Rust only: the binary to build (`cargo build --bin <name>`).
+    #[serde(default)]
+    binary: Option<String>,
+}
+
+/// What the build produces.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Kind {
+    Node,
+    Rust,
 }
 
 #[derive(Debug)]
@@ -107,6 +131,12 @@ pub struct Request {
     timeout: Duration,
     ignore_scripts: bool,
     server: bool,
+    kind: Kind,
+    node_image: Option<ImageReference>,
+    binary: Option<String>,
+    /// Rust only: the caller's ceiling for the memory limit, never above what
+    /// the server can spare.
+    memory_cap: Option<u32>,
     pub request_id: RequestId,
     pub idempotency_key: Option<IdempotencyKey>,
 }
@@ -120,8 +150,17 @@ pub enum RequestError {
     InvalidScript,
     InvalidOutputDir,
     InvalidLimit,
+    InvalidKind,
+    InvalidBinary,
     InvalidRequestId,
     InvalidIdempotencyKey,
+}
+
+/// A Cargo binary name: the first character is never `-`.
+fn valid_binary(value: &str) -> bool {
+    let first = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let rest = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-');
+    crate::util::charset_ok(value, 64, first, rest)
 }
 
 /// An npm script name: the first character is never `-`, so it cannot be
@@ -171,6 +210,38 @@ impl Request {
         {
             return Err(RequestError::InvalidOutputDir);
         }
+        let kind = match plan.kind.as_deref() {
+            None | Some("node") => Kind::Node,
+            Some("rust") => Kind::Rust,
+            Some(_) => return Err(RequestError::InvalidKind),
+        };
+        let (node_image, binary) = match kind {
+            Kind::Node => {
+                if plan.node_image.is_some() || plan.binary.is_some() {
+                    return Err(RequestError::InvalidKind);
+                }
+                (None, None)
+            }
+            Kind::Rust => {
+                let binary = plan.binary.ok_or(RequestError::InvalidBinary)?;
+                if !valid_binary(&binary) {
+                    return Err(RequestError::InvalidBinary);
+                }
+                let node_image = plan
+                    .node_image
+                    .map(|value| {
+                        let image = ImageReference::parse(&value)
+                            .map_err(|_| RequestError::InvalidImage)?;
+                        if image.as_str().contains("@sha256:") {
+                            Ok(image)
+                        } else {
+                            Err(RequestError::InvalidImage)
+                        }
+                    })
+                    .transpose()?;
+                (node_image, Some(binary))
+            }
+        };
         let memory_mb = plan.memory_mb.unwrap_or(DEFAULT_MEMORY_MB);
         let timeout_secs = plan.timeout_secs.unwrap_or(DEFAULT_TIMEOUT_SECS);
         if !MEMORY_MB.contains(&memory_mb) || !TIMEOUT_SECS.contains(&timeout_secs) {
@@ -187,6 +258,10 @@ impl Request {
             timeout: Duration::from_secs(timeout_secs),
             ignore_scripts: plan.ignore_scripts,
             server: plan.server,
+            kind,
+            node_image,
+            binary,
+            memory_cap: (kind == Kind::Rust).then_some(plan.memory_mb).flatten(),
             request_id: RequestId::parse(request_id).map_err(|_| RequestError::InvalidRequestId)?,
             idempotency_key: key
                 .map(IdempotencyKey::parse)
@@ -220,6 +295,9 @@ pub struct Context<'a> {
     /// Host path of the engine state root (the bind-mount source).
     pub state_path: &'a Path,
     pub docker_program: &'a str,
+    /// What this server can spare for a Rust build
+    /// (`rust_limits::host_facts` on a host).
+    pub host_facts: fn(&Path) -> Result<crate::rust_limits::HostFacts, crate::rust_limits::Refusal>,
 }
 
 #[derive(Debug)]
@@ -233,6 +311,9 @@ pub enum Error {
     /// The project cannot be built as asked (missing lockfile, script,
     /// output; a symlink or an oversized tree).
     Project(&'static str),
+    /// The server cannot spare what a Rust build needs (or the numbers could
+    /// not be read); the message names them. Nothing was started.
+    Resources(String),
     /// A container run failed; `phase` names it.
     Build {
         phase: &'static str,
@@ -264,6 +345,7 @@ impl Error {
                 "could not run the build container".into(),
             ),
             Self::Project(message) => (ErrorCode::InvalidInput, (*message).into()),
+            Self::Resources(message) => (ErrorCode::InsufficientResources, message.clone()),
             Self::Build { phase, diagnostics } => {
                 let code = if diagnostics.timed_out {
                     ErrorCode::Timeout
@@ -499,9 +581,18 @@ pub(crate) fn sandbox_run_args(
 
 /// One container run with fixed arguments. The container is removed
 /// afterwards (`--rm` on a normal exit, `rm -f` after a timeout or kill).
+/// The image and limits of one container run.
+struct RunSpec<'a> {
+    image: &'a ImageReference,
+    memory_mb: u32,
+    timeout: Duration,
+}
+
+#[allow(clippy::too_many_arguments)]
 fn run_container(
     ctx: &Context<'_>,
     req: &Request,
+    spec: &RunSpec<'_>,
     work: &Path,
     phase: &str,
     argv: &[&str],
@@ -516,15 +607,15 @@ fn run_container(
     let mut args = sandbox_run_args(
         &name,
         (req.uid, req.gid),
-        req.memory_mb,
+        spec.memory_mb,
         source,
-        req.image.as_str(),
+        spec.image.as_str(),
     );
     args.extend(argv.iter().map(|arg| (*arg).to_owned()));
     let output = process::run(
         &ProcessRequest::new(ctx.docker_program).args(args),
         &ProcessLimits {
-            timeout: req.timeout,
+            timeout: spec.timeout,
             max_stdout_bytes: MAX_RUN_OUTPUT,
             max_stderr_bytes: MAX_RUN_OUTPUT,
         },
@@ -610,23 +701,19 @@ struct Built {
     bytes: u64,
 }
 
-fn build(
-    ctx: &Context<'_>,
+/// The private staging copy of the project: `work/<request id>` of the build
+/// scope, owned by the build identity. Returns the project root and the copy.
+fn stage(
     req: &Request,
     scope: &ManagedRoot,
-    scope_dir: &Path,
-    log: &mut String,
-    cancel: &CancellationToken,
-) -> Result<Built, Error> {
+    skip: fn(&str) -> bool,
+) -> Result<(ManagedRoot, ManagedRoot), Error> {
     let id = req.request_id;
     let source = ManagedRoot::open(
         &TrustedRoot::parse(&req.project_root)
             .map_err(|_| Error::Project("the project root cannot be opened"))?,
     )
     .map_err(|_| Error::Project("the project root cannot be opened"))?;
-    let manager =
-        PackageManager::detect(&source).map_err(|error| Error::Project(error.message()))?;
-
     let work_rel = rel(format!("work/{id}"));
     scope.create_dir_all(&work_rel).map_err(Error::Io)?;
     let work = scope.open_managed_dir(&work_rel).map_err(Error::Io)?;
@@ -640,7 +727,7 @@ fn build(
         &source,
         &work,
         &CopyRules {
-            skip: skip_for_build,
+            skip,
             owner,
             max_entries: SOURCE_MAX_ENTRIES,
             max_bytes: SOURCE_MAX_BYTES,
@@ -648,6 +735,199 @@ fn build(
         0,
         &mut copied,
     )?;
+    Ok((source, work))
+}
+
+/// Names the staging copy of a Rust project never takes: compiled output (the
+/// build makes its own), dependencies of the asset step, and credentials.
+fn skip_for_rust(name: &str) -> bool {
+    matches!(name, "target" | "node_modules" | ".git" | ".npmrc")
+        || name == ".env"
+        || name.starts_with(".env.")
+}
+
+/// The directories of a Rust application the binary needs next to it; the
+/// artifact always has `storage/` (it is the writable data mount at run time).
+const RUST_ARTIFACT_DIRS: [&str; 3] = ["public", "resources", "storage"];
+/// The binary of the artifact: a fixed name, so the start command is fixed.
+pub const RUST_ARTIFACT_BINARY: &str = "app";
+
+fn has_file(root: &ManagedRoot, name: &str) -> Result<bool, Error> {
+    Ok(root
+        .child_entries()
+        .map_err(Error::Io)?
+        .iter()
+        .any(|child| !child.is_dir && child.name.to_str() == Some(name)))
+}
+
+/// A Rust application: the optional asset step, then `cargo build --release`
+/// with limits taken from this server. The server is asked first: one that
+/// cannot spare the minimum is refused before any file is copied.
+fn build_rust(
+    ctx: &Context<'_>,
+    req: &Request,
+    scope: &ManagedRoot,
+    scope_dir: &Path,
+    log: &mut String,
+    cancel: &CancellationToken,
+) -> Result<Built, Error> {
+    let id = req.request_id;
+    let binary = req
+        .binary
+        .as_deref()
+        .ok_or(Error::Project("a Rust build needs a binary name"))?;
+    let limits = (ctx.host_facts)(ctx.state_path)
+        .and_then(|facts| crate::rust_limits::derive(&facts, req.memory_cap))
+        .map_err(|refusal| Error::Resources(refusal.message()))?;
+    log.push_str(&format!(
+        "== limits ==\nmemory {} MiB, {} jobs, {} s (from this server)\n\n",
+        limits.memory_mb, limits.jobs, limits.timeout_secs
+    ));
+
+    let (source, work) = stage(req, scope, skip_for_rust)?;
+    if !has_file(&work, "Cargo.toml")? || !has_file(&work, "Cargo.lock")? {
+        return Err(Error::Project(
+            "Cargo.toml and Cargo.lock are required (the build uses the locked versions)",
+        ));
+    }
+    let work_dir = scope_dir.join("work").join(id.to_string());
+
+    if has_file(&work, "package.json")? {
+        let image = req.node_image.as_ref().ok_or(Error::Project(
+            "the project has a package.json, so a Node image for its assets is required",
+        ))?;
+        let manager =
+            PackageManager::detect(&source).map_err(|error| Error::Project(error.message()))?;
+        if !has_script(&work, &req.script)? {
+            return Err(Error::Project(
+                "package.json has no script with the requested name",
+            ));
+        }
+        for (phase, argv) in [
+            (manager.install_phase(), manager.install(req.ignore_scripts)),
+            ("the asset build", manager.run_script(&req.script)),
+        ] {
+            if cancel.is_cancelled() {
+                return Err(Error::Cancelled);
+            }
+            let output = run_container(
+                ctx,
+                req,
+                &RunSpec {
+                    image,
+                    memory_mb: limits.memory_mb,
+                    timeout: Duration::from_secs(limits.timeout_secs),
+                },
+                &work_dir,
+                &phase.replace(' ', "-"),
+                &argv.iter().map(String::as_str).collect::<Vec<_>>(),
+                log,
+                cancel,
+            )?;
+            if !exited_ok(&output) {
+                return Err(Error::Build {
+                    phase,
+                    diagnostics: SubprocessDiagnostics::from_output(ctx.docker_program, &output),
+                });
+            }
+        }
+    }
+
+    if cancel.is_cancelled() {
+        return Err(Error::Cancelled);
+    }
+    // No shell: `env` sets the variables, the job count is a number and the
+    // binary name passed the Cargo-name check (never starts with `-`).
+    let jobs = format!("CARGO_BUILD_JOBS={}", limits.jobs);
+    let output = run_container(
+        ctx,
+        req,
+        &RunSpec {
+            image: &req.image,
+            memory_mb: limits.memory_mb,
+            timeout: Duration::from_secs(limits.timeout_secs),
+        },
+        &work_dir,
+        "cargo-build",
+        &[
+            "env",
+            "CARGO_HOME=/work/.cargo",
+            "CARGO_TARGET_DIR=/work/target",
+            &jobs,
+            "CARGO_TERM_COLOR=never",
+            "CARGO_INCREMENTAL=0",
+            "cargo",
+            "build",
+            "--release",
+            "--locked",
+            "--bin",
+            binary,
+        ],
+        log,
+        cancel,
+    )?;
+    if !exited_ok(&output) {
+        return Err(Error::Build {
+            phase: "the cargo build",
+            diagnostics: SubprocessDiagnostics::from_output(ctx.docker_program, &output),
+        });
+    }
+
+    let release = open_output(&work, &["target".to_owned(), "release".to_owned()])?;
+    let artifact_rel = rel(format!("artifacts/{id}"));
+    scope.create_dir_all(&artifact_rel).map_err(Error::Io)?;
+    scope.set_mode(&artifact_rel, 0o755).map_err(Error::Io)?;
+    let artifact = scope.open_managed_dir(&artifact_rel).map_err(Error::Io)?;
+    let mut taken = Copied::default();
+    let app = rel(RUST_ARTIFACT_BINARY);
+    let mut input = release
+        .open_regular_read(&rel(binary))
+        .map_err(|_| Error::Project("the build produced no binary with that name"))?;
+    let mut out = artifact
+        .create_new_file_with_mode(&app, 0o600)
+        .map_err(Error::Io)?;
+    let written =
+        io::copy(&mut (&mut input).take(MAX_FILE_BYTES * 4 + 1), &mut out).map_err(Error::Io)?;
+    if written > MAX_FILE_BYTES * 4 {
+        return Err(Error::Project("the binary is too large"));
+    }
+    drop(out);
+    artifact.set_mode(&app, 0o755).map_err(Error::Io)?;
+    taken.files += 1;
+    taken.bytes += written;
+
+    let rules = CopyRules {
+        skip: skip_nothing,
+        owner: None,
+        max_entries: ARTIFACT_MAX_ENTRIES,
+        max_bytes: ARTIFACT_MAX_BYTES,
+    };
+    for name in RUST_ARTIFACT_DIRS {
+        let target = descend_create(&artifact, &[name.to_owned()])?;
+        // A missing directory is an empty one: `storage/` is only a mount point.
+        if let Ok(from) = open_output(&work, &[name.to_owned()]) {
+            copy_tree(&from, &target, &rules, 0, &mut taken)?;
+        }
+    }
+    artifact.sync_all().map_err(Error::Io)?;
+    Ok(Built {
+        files: taken.files,
+        bytes: taken.bytes,
+    })
+}
+
+fn build(
+    ctx: &Context<'_>,
+    req: &Request,
+    scope: &ManagedRoot,
+    scope_dir: &Path,
+    log: &mut String,
+    cancel: &CancellationToken,
+) -> Result<Built, Error> {
+    let id = req.request_id;
+    let (source, work) = stage(req, scope, skip_for_build)?;
+    let manager =
+        PackageManager::detect(&source).map_err(|error| Error::Project(error.message()))?;
     if !has_script(&work, &req.script)? {
         return Err(Error::Project(
             "package.json has no script with the requested name",
@@ -665,6 +945,11 @@ fn build(
         let output = run_container(
             ctx,
             req,
+            &RunSpec {
+                image: &req.image,
+                memory_mb: req.memory_mb,
+                timeout: req.timeout,
+            },
             &work_dir,
             &phase.replace(' ', "-"),
             &argv.iter().map(String::as_str).collect::<Vec<_>>(),
@@ -800,7 +1085,10 @@ pub fn execute(
     let outcome = if cancel.is_cancelled() {
         Err(Error::Cancelled)
     } else {
-        build(ctx, req, &scope, &scope_dir, &mut log, cancel)
+        match req.kind {
+            Kind::Node => build(ctx, req, &scope, &scope_dir, &mut log, cancel),
+            Kind::Rust => build_rust(ctx, req, &scope, &scope_dir, &mut log, cancel),
+        }
     };
     // The staging copy is never kept; a failed build keeps only its log.
     let _ = scope.remove_dir_all(&rel(format!("work/{id}")));
@@ -964,6 +1252,16 @@ exit 0
         path.to_string_lossy().into_owned()
     }
 
+    /// A server with plenty of room (the tests do not read this machine).
+    fn roomy_host(_: &Path) -> Result<crate::rust_limits::HostFacts, crate::rust_limits::Refusal> {
+        Ok(crate::rust_limits::HostFacts {
+            mem_total: 16 << 30,
+            mem_available: 10 << 30,
+            cpus: 8,
+            disk_free: 50 << 30,
+        })
+    }
+
     fn calls(directory: &Path) -> Vec<String> {
         fs::read_to_string(directory.join("calls.log"))
             .unwrap_or_default()
@@ -999,6 +1297,7 @@ exit 0
             engine_state: &state,
             state_path: &f.state,
             docker_program: &f.docker,
+            host_facts: roomy_host,
         };
         let request = Request::parse(&plan(&f.project, extra), id, key).unwrap();
         execute(&ctx, &request, &CancellationToken::default())
@@ -1388,5 +1687,357 @@ exit 0
         ] {
             assert!(!skip_for_build(name), "{name}");
         }
+    }
+
+    // ── Rust applications ────────────────────────────────────────────────
+
+    const RUST_IMAGE: &str = "docker.io/library/rust:1-slim-bookworm";
+    const NODE_IMAGE: &str = "docker.io/library/node:24-bookworm-slim";
+
+    fn rust_plan(project: &Path, extra: &str) -> String {
+        format!(
+            r#"{{"projectRoot":"{}","image":"{RUST_IMAGE}@sha256:{DIGEST}","uid":1000,"gid":1000,"kind":"rust","binary":"myapp"{extra}}}"#,
+            project.display()
+        )
+    }
+
+    fn node_image_extra() -> String {
+        format!(r#","nodeImage":"{NODE_IMAGE}@sha256:{DIGEST}""#)
+    }
+
+    /// A Laravel Rust project: sources, the lockfile, the directories the
+    /// binary needs, a compiled `target` and credentials that must not be staged.
+    fn rust_project(dir: &Path, with_assets: bool) -> PathBuf {
+        let root = dir.join("site");
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(root.join("Cargo.toml"), "[package]\nname = \"myapp\"\n").unwrap();
+        fs::write(root.join("Cargo.lock"), "# lock\n").unwrap();
+        fs::write(root.join("src/main.rs"), "fn main() {}").unwrap();
+        fs::create_dir_all(root.join("public")).unwrap();
+        fs::write(root.join("public/robots.txt"), "User-agent: *\n").unwrap();
+        fs::create_dir_all(root.join("resources/views")).unwrap();
+        fs::write(root.join("resources/views/welcome.html"), "hello").unwrap();
+        fs::write(root.join(".env"), "APP_KEY=secret").unwrap();
+        fs::create_dir_all(root.join("target/release")).unwrap();
+        fs::write(root.join("target/release/stale"), "old").unwrap();
+        if with_assets {
+            fs::write(
+                root.join("package.json"),
+                r#"{"scripts":{"build":"vite build"}}"#,
+            )
+            .unwrap();
+            fs::write(root.join("package-lock.json"), "{}").unwrap();
+        }
+        root
+    }
+
+    /// `cargo build` writes the binary the real build would; the asset step
+    /// writes `public/build`. `FAIL=cargo` makes the compile exit 1.
+    fn fake_docker_rust(directory: &Path, fail: &str) -> String {
+        let path = directory.join("fake-docker");
+        fs::write(
+            &path,
+            format!(
+                r#"#!/bin/sh
+printf '%s\n' "$*" >> '{log}'
+src=$(printf '%s' "$*" | sed -n 's/.*source=\([^,]*\),.*/\1/p')
+case "$*" in
+  "rm -f"*) exit 0 ;;
+  *" npm ci"*) ls -A "$src" > '{listing}' ;;
+  *" npm run build"*) mkdir -p "$src/public/build" && echo js > "$src/public/build/app.js" ;;
+  *"cargo build"*)
+    case "{fail}" in cargo) echo "cargo boom"; exit 1;; esac
+    ls -A "$src" > '{listing}'
+    mkdir -p "$src/target/release" && printf 'ELF' > "$src/target/release/myapp" && chmod 755 "$src/target/release/myapp" ;;
+esac
+exit 0
+"#,
+                log = directory.join("calls.log").display(),
+                listing = directory.join("staged-rust.ls").display(),
+                fail = fail,
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        path.to_string_lossy().into_owned()
+    }
+
+    fn rust_fixture(fail: &str, assets: bool) -> Fixture {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state");
+        fs::create_dir(&state).unwrap();
+        let project = rust_project(dir.path(), assets);
+        let docker = fake_docker_rust(dir.path(), fail);
+        Fixture {
+            dir,
+            state,
+            project,
+            docker,
+        }
+    }
+
+    fn run_rust(
+        f: &Fixture,
+        extra: &str,
+        host: fn(&Path) -> Result<crate::rust_limits::HostFacts, crate::rust_limits::Refusal>,
+    ) -> Result<BuildResult, Error> {
+        let state = managed(&f.state);
+        let ctx = Context {
+            engine_state: &state,
+            state_path: &f.state,
+            docker_program: &f.docker,
+            host_facts: host,
+        };
+        let request = Request::parse(&rust_plan(&f.project, extra), ID, None).unwrap();
+        execute(&ctx, &request, &CancellationToken::default())
+    }
+
+    #[test]
+    fn rust_requests_are_validated_in_full() {
+        let root = Path::new("/var/www/site");
+        let ok = |extra: &str| Request::parse(&rust_plan(root, extra), ID, None);
+        assert!(ok("").is_ok());
+        assert!(ok(&node_image_extra()).is_ok());
+        assert!(ok(r#","memoryMb":4096"#).is_ok());
+        for (extra, error) in [
+            (r#","nodeImage":"node:24""#, RequestError::InvalidImage),
+            (
+                r#","nodeImage":"evil.example.com/n@sha256:0000000000000000000000000000000000000000000000000000000000000000""#,
+                RequestError::InvalidImage,
+            ),
+            (r#","memoryMb":100"#, RequestError::InvalidLimit),
+        ] {
+            assert_eq!(ok(extra).unwrap_err(), error, "{extra}");
+        }
+        let bad = |kind: &str, binary: &str| {
+            format!(
+                r#"{{"projectRoot":"/var/www/site","image":"{RUST_IMAGE}@sha256:{DIGEST}","uid":1000,"gid":1000{kind}{binary}}}"#
+            )
+        };
+        for (kind, binary, error) in [
+            (
+                r#","kind":"go""#,
+                r#","binary":"x""#,
+                RequestError::InvalidKind,
+            ),
+            (r#","kind":"rust""#, "", RequestError::InvalidBinary),
+            (
+                r#","kind":"rust""#,
+                r#","binary":"--help""#,
+                RequestError::InvalidBinary,
+            ),
+            (
+                r#","kind":"rust""#,
+                r#","binary":"a b""#,
+                RequestError::InvalidBinary,
+            ),
+            (
+                r#","kind":"rust""#,
+                r#","binary":"a/b""#,
+                RequestError::InvalidBinary,
+            ),
+            (
+                r#","kind":"rust""#,
+                r#","binary":"""#,
+                RequestError::InvalidBinary,
+            ),
+            // The Rust fields do not belong to a Node build.
+            ("", r#","binary":"x""#, RequestError::InvalidKind),
+            (
+                r#","kind":"node""#,
+                r#","binary":"x""#,
+                RequestError::InvalidKind,
+            ),
+        ] {
+            assert_eq!(
+                Request::parse(&bad(kind, binary), ID, None).unwrap_err(),
+                error,
+                "{kind}{binary}"
+            );
+        }
+        assert!(
+            Request::parse(
+                &bad(r#","kind":"rust""#, r#","binary":"my_app-2""#),
+                ID,
+                None
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn a_rust_project_is_built_with_limits_from_the_server() {
+        let f = rust_fixture("", false);
+        let result = run_rust(&f, "", roomy_host).unwrap();
+        let artifact = Path::new(&result.artifact_path);
+        let app = artifact.join("app");
+        assert_eq!(fs::read(&app).unwrap(), b"ELF");
+        assert_eq!(
+            fs::metadata(&app).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+        assert_eq!(
+            fs::read_to_string(artifact.join("public/robots.txt")).unwrap(),
+            "User-agent: *\n"
+        );
+        assert!(artifact.join("resources/views/welcome.html").is_file());
+        assert!(artifact.join("storage").is_dir(), "the mount point exists");
+        assert!(!artifact.join("target").exists() && !artifact.join(".env").exists());
+
+        // 10 GiB free of 16: 3276 MiB kept for the sites, 6964 MiB for the build, 6 jobs.
+        let recorded = calls(f.dir.path());
+        assert_eq!(recorded.len(), 1, "{recorded:?}");
+        let call = &recorded[0];
+        for flag in [
+            "--user 1000:1000",
+            "--cap-drop ALL",
+            "--security-opt no-new-privileges",
+            "--read-only",
+            "--memory 6964m",
+            "--memory-swap 6964m",
+            "rust:1-slim-bookworm@sha256:",
+            "env CARGO_HOME=/work/.cargo CARGO_TARGET_DIR=/work/target CARGO_BUILD_JOBS=6",
+            "cargo build --release --locked --bin myapp",
+        ] {
+            assert!(call.contains(flag), "{flag} missing in {call}");
+        }
+        assert!(
+            !call.contains("docker.sock") && !call.contains("--privileged"),
+            "{call}"
+        );
+
+        // The container saw the sources and nothing of the site's secrets or old output.
+        let staged = fs::read_to_string(f.dir.path().join("staged-rust.ls")).unwrap();
+        let names: Vec<&str> = staged.lines().collect();
+        assert!(names.contains(&"Cargo.toml") && names.contains(&"Cargo.lock"));
+        assert!(!names.contains(&".env"), "{names:?}");
+        assert!(!staged.contains("stale"), "{names:?}");
+        assert!(
+            fs::read_to_string(
+                f.state
+                    .join("node-build")
+                    .read_dir()
+                    .unwrap()
+                    .next()
+                    .unwrap()
+                    .unwrap()
+                    .path()
+                    .join("logs")
+                    .join(format!("{ID}.log"))
+            )
+            .unwrap()
+            .contains("memory 6964 MiB, 6 jobs")
+        );
+    }
+
+    #[test]
+    fn the_assets_are_built_first_with_the_node_image() {
+        let f = rust_fixture("", true);
+        let result = run_rust(&f, &node_image_extra(), roomy_host).unwrap();
+        let artifact = Path::new(&result.artifact_path);
+        assert_eq!(
+            fs::read_to_string(artifact.join("public/build/app.js")).unwrap(),
+            "js\n"
+        );
+        let recorded = calls(f.dir.path());
+        assert_eq!(recorded.len(), 3, "{recorded:?}");
+        assert!(
+            recorded[0].contains("node:24-bookworm-slim@sha256:")
+                && recorded[0].ends_with(" npm ci --no-audit --no-fund")
+        );
+        assert!(recorded[1].ends_with(" npm run build"));
+        assert!(recorded[2].contains("rust:1-slim-bookworm@sha256:"));
+        assert!(
+            recorded[0].contains("--memory 6964m"),
+            "the assets use the same limit"
+        );
+    }
+
+    #[test]
+    fn a_package_json_without_a_node_image_is_refused_before_any_container() {
+        let f = rust_fixture("", true);
+        let error = run_rust(&f, "", roomy_host).unwrap_err();
+        assert!(
+            matches!(error, Error::Project(m) if m.contains("Node image")),
+            "{error:?}"
+        );
+        assert!(calls(f.dir.path()).is_empty());
+    }
+
+    #[test]
+    fn a_server_without_room_is_refused_with_the_numbers_and_nothing_is_started() {
+        fn tiny(_: &Path) -> Result<crate::rust_limits::HostFacts, crate::rust_limits::Refusal> {
+            Ok(crate::rust_limits::HostFacts {
+                mem_total: 2 << 30,
+                mem_available: 1 << 30,
+                cpus: 2,
+                disk_free: 50 << 30,
+            })
+        }
+        let f = rust_fixture("", false);
+        let error = run_rust(&f, "", tiny).unwrap_err();
+        let (code, message) = error.protocol();
+        assert_eq!(code, ErrorCode::InsufficientResources);
+        assert!(message.contains("can spare 512 MiB of memory"), "{message}");
+        assert!(message.contains("at least 1536 MiB"), "{message}");
+        assert!(calls(f.dir.path()).is_empty(), "no container was started");
+        assert!(
+            !f.state
+                .join("node-build")
+                .read_dir()
+                .unwrap()
+                .next()
+                .unwrap()
+                .unwrap()
+                .path()
+                .join("work")
+                .join(ID)
+                .exists(),
+            "nothing was staged"
+        );
+
+        // A reading that fails is a refusal, not a guess.
+        fn unreadable(
+            _: &Path,
+        ) -> Result<crate::rust_limits::HostFacts, crate::rust_limits::Refusal> {
+            Err(crate::rust_limits::Refusal::Unknown("free memory"))
+        }
+        let again = run_rust(&rust_fixture("", false), "", unreadable).unwrap_err();
+        assert_eq!(again.protocol().0, ErrorCode::InsufficientResources);
+        assert!(again.protocol().1.contains("could not be read"));
+    }
+
+    #[test]
+    fn the_lockfile_is_required_and_a_failed_compile_leaves_only_a_log() {
+        let f = rust_fixture("", false);
+        fs::remove_file(f.project.join("Cargo.lock")).unwrap();
+        let error = run_rust(&f, "", roomy_host).unwrap_err();
+        assert!(
+            matches!(error, Error::Project(m) if m.contains("Cargo.lock are required")),
+            "{error:?}"
+        );
+        assert!(calls(f.dir.path()).is_empty());
+
+        let f = rust_fixture("cargo", false);
+        let error = run_rust(&f, "", roomy_host).unwrap_err();
+        let (code, message) = error.protocol();
+        assert_eq!(code, ErrorCode::SubprocessFailed);
+        assert!(message.starts_with("the cargo build failed"), "{message}");
+        let scope = f
+            .state
+            .join("node-build")
+            .read_dir()
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        assert_eq!(scope.join("artifacts").read_dir().unwrap().count(), 0);
+        assert!(!scope.join("work").join(ID).exists(), "staging is removed");
+        assert!(
+            fs::read_to_string(scope.join("logs").join(format!("{ID}.log")))
+                .unwrap()
+                .contains("cargo boom")
+        );
     }
 }
