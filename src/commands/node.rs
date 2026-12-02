@@ -110,6 +110,7 @@ fn build(
             engine_state: &state,
             state_path: config.state_root.as_path(),
             docker_program: "docker",
+            host_facts: crate::rust_limits::host_facts,
         };
         match node_build::execute(
             &context,
@@ -146,6 +147,8 @@ fn request_error_message(error: node_build::RequestError) -> &'static str {
         E::InvalidScript => "script is invalid",
         E::InvalidOutputDir => "output directory is invalid",
         E::InvalidLimit => "memory or timeout is outside the allowed range",
+        E::InvalidKind => "kind must be node or rust, and the Rust fields belong to rust only",
+        E::InvalidBinary => "binary is required for a Rust build and must be a Cargo binary name",
         E::InvalidRequestId => "request-id is not a canonical UUID",
         E::InvalidIdempotencyKey => "idempotency-key is invalid",
     }
@@ -163,6 +166,7 @@ fn app_request_error(error: node_app::RequestError) -> &'static str {
         E::InvalidAdapter => "adapter is not supported",
         E::InvalidLimit => "memory is outside the allowed range",
         E::InvalidEnv => "environment names or values are not allowed",
+        E::InvalidHealthPath => "health path must be an absolute path of plain characters",
         E::InvalidRequestId => "request-id is not a canonical UUID",
         E::InvalidIdempotencyKey => "idempotency-key is invalid",
     }

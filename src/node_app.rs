@@ -15,7 +15,13 @@
 //! writable), memory and PID limits and bounded logs. It publishes no host
 //! port and shares a network only with the ingress. The command is fixed by
 //! the adapter (`node ./dist/server/entry.mjs` for `astro-node`); a request
-//! never supplies a command. Secrets travel only in the request file and a
+//! never supplies a command. A `laravel-rust` application is the compiled
+//! binary of a `node.build` with `kind: "rust"`: no install step, the release
+//! is the artifact as it is, `storage/` is the writable data mount, and a
+//! deploy can run `./app migrate --force` first (before the old container
+//! steps aside), start a queue worker and a scheduler as companion containers
+//! of the same release, and join the managed stack's backend network to reach
+//! the database. Secrets travel only in the request file and a
 //! root-only env file that is deleted once the container exists; they are
 //! never in argv, logs, the response or the journal.
 
@@ -63,6 +69,7 @@ pub const INGRESS_CONTAINER: &str = "wcp-ingress-1";
 pub const STATIC_ROOT: &str = "/var/lib/wcp-static";
 const LABEL_APP: &str = "wcp.node-app";
 const LABEL_RELEASE: &str = "wcp.node-release";
+const LABEL_ROLE: &str = "wcp.node-role";
 const DEFAULT_MEMORY_MB: u32 = 512;
 const MEMORY_MB: std::ops::RangeInclusive<u32> = 256..=4096;
 const MAX_ENV: usize = 32;
@@ -71,11 +78,19 @@ const KEEP_RELEASES: usize = 2;
 const INSTALL_TIMEOUT: Duration = Duration::from_secs(900);
 const DOCKER_TIMEOUT: Duration = Duration::from_secs(60);
 const STOP_GRACE: &str = "20";
+/// The data services' network of the managed stack (Compose project `wcp`,
+/// network `backend`): a Rust application that uses a managed database joins it.
+const BACKEND_NETWORK: &str = "wcp_backend";
+const MIGRATE_TIMEOUT: Duration = Duration::from_secs(600);
+/// The health path a Laravel Rust application answers 200 on by default.
+const DEFAULT_HEALTH_PATH: &str = "/up";
 const MAX_OUTPUT: usize = 64 * 1024;
 /// Environment names the engine sets itself.
-const RESERVED_ENV: [&str; 8] = [
+const RESERVED_ENV: [&str; 10] = [
     "HOST",
     "PORT",
+    "SERVER_HOST",
+    "SERVER_PORT",
     "NODE_ENV",
     "HOME",
     "PATH",
@@ -90,16 +105,23 @@ const RESERVED_ENV: [&str; 8] = [
 pub enum Adapter {
     /// `@astrojs/node` in standalone mode (EmDash and plain Astro SSR).
     AstroNode,
+    /// A compiled Laravel Rust application (the artifact of a Rust build).
+    LaravelRust,
 }
 
 impl Adapter {
     fn parse(value: &str) -> Option<Self> {
-        (value == "astro-node").then_some(Self::AstroNode)
+        match value {
+            "astro-node" => Some(Self::AstroNode),
+            "laravel-rust" => Some(Self::LaravelRust),
+            _ => None,
+        }
     }
 
     pub const fn name(self) -> &'static str {
         match self {
             Self::AstroNode => "astro-node",
+            Self::LaravelRust => "laravel-rust",
         }
     }
 
@@ -107,13 +129,19 @@ impl Adapter {
     const fn entry(self) -> &'static str {
         match self {
             Self::AstroNode => "dist/server/entry.mjs",
+            Self::LaravelRust => crate::node_build::RUST_ARTIFACT_BINARY,
         }
     }
 
     const fn command(self) -> &'static [&'static str] {
         match self {
             Self::AstroNode => &["node", "./dist/server/entry.mjs"],
+            Self::LaravelRust => &["./app"],
         }
+    }
+
+    const fn is_rust(self) -> bool {
+        matches!(self, Self::LaravelRust)
     }
 }
 
@@ -142,6 +170,23 @@ struct DeployPlan {
     env: BTreeMap<String, String>,
     #[serde(default)]
     secret_env: BTreeMap<String, String>,
+    /// Laravel Rust only: run `./app migrate --force` once before the swap.
+    #[serde(default)]
+    migrate: bool,
+    /// Laravel Rust only: a queue worker container of the same release.
+    #[serde(default)]
+    queue: bool,
+    /// Laravel Rust only: a scheduler container of the same release
+    /// (`schedule:run` every minute).
+    #[serde(default)]
+    schedule: bool,
+    /// Laravel Rust only: join the managed stack's backend network, so the
+    /// application reaches its managed database.
+    #[serde(default)]
+    backend_network: bool,
+    /// Laravel Rust only: the path the health check asks for (default `/up`).
+    #[serde(default)]
+    health_path: Option<String>,
 }
 
 /// Where a deploy takes its files from.
@@ -164,6 +209,11 @@ pub struct DeployRequest {
     memory_mb: u32,
     env: BTreeMap<String, String>,
     secret_env: BTreeMap<String, String>,
+    migrate: bool,
+    queue: bool,
+    schedule: bool,
+    backend_network: bool,
+    health_path: String,
     pub request_id: RequestId,
     pub idempotency_key: Option<IdempotencyKey>,
 }
@@ -189,8 +239,20 @@ pub enum RequestError {
     InvalidAdapter,
     InvalidLimit,
     InvalidEnv,
+    InvalidHealthPath,
     InvalidRequestId,
     InvalidIdempotencyKey,
+}
+
+/// A path for the health check: absolute, a few safe characters, no query.
+fn valid_health_path(value: &str) -> bool {
+    value.starts_with('/')
+        && value.len() <= 64
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'.' | b'_' | b'-' | b'~'))
+        && !value.contains("//")
+        && !value.split('/').any(|part| part == "..")
 }
 
 fn valid_env_name(name: &str) -> bool {
@@ -251,6 +313,23 @@ impl DeployRequest {
         {
             return Err(RequestError::InvalidEnv);
         }
+        let adapter = Adapter::parse(&plan.adapter).ok_or(RequestError::InvalidAdapter)?;
+        // The Rust-only fields mean nothing to another adapter: refused, not ignored.
+        if !adapter.is_rust()
+            && (plan.migrate
+                || plan.queue
+                || plan.schedule
+                || plan.backend_network
+                || plan.health_path.is_some())
+        {
+            return Err(RequestError::InvalidAdapter);
+        }
+        let health_path = plan
+            .health_path
+            .unwrap_or_else(|| DEFAULT_HEALTH_PATH.to_owned());
+        if !valid_health_path(&health_path) {
+            return Err(RequestError::InvalidHealthPath);
+        }
         let (request_id, idempotency_key) = ids(request_id, key)?;
         let parse_id =
             |value: &str| RequestId::parse(value).map_err(|_| RequestError::InvalidBuildId);
@@ -266,10 +345,15 @@ impl DeployRequest {
             image,
             uid: plan.uid,
             gid: plan.gid,
-            adapter: Adapter::parse(&plan.adapter).ok_or(RequestError::InvalidAdapter)?,
+            adapter,
             memory_mb,
             env: plan.env,
             secret_env: plan.secret_env,
+            migrate: plan.migrate,
+            queue: plan.queue,
+            schedule: plan.schedule,
+            backend_network: plan.backend_network,
+            health_path,
             request_id,
             idempotency_key,
         })
@@ -373,6 +457,13 @@ pub struct AppStatus {
     /// The releases kept on the host, newest first: what a rollback can
     /// start. `None` when the directory could not be read.
     pub releases: Option<Vec<String>>,
+    /// State of the queue worker container (`running`, `exited`, ..., or
+    /// `absent`); `None` when docker did not say.
+    #[serde(default)]
+    pub queue: Option<String>,
+    /// State of the scheduler container, as for `queue`.
+    #[serde(default)]
+    pub schedule: Option<String>,
 }
 
 // ───────────────────────────── errors ─────────────────────────────
@@ -894,6 +985,99 @@ struct Progress {
     previous: Option<bool>,
     /// The route text before this deploy, once the route was changed.
     route_changed: Option<Option<String>>,
+    /// Queue worker and scheduler containers this deploy touched.
+    companions: Vec<CompanionProgress>,
+}
+
+/// One companion container of a Laravel Rust application.
+struct CompanionProgress {
+    role: Role,
+    /// The previous container was renamed aside; whether it was running.
+    previous: Option<bool>,
+    /// A new container of this role was started.
+    started: bool,
+}
+
+/// The root-only env file with the application's secrets. It is removed when
+/// the deploy ends, on every path, and is never in argv or a log.
+struct SecretFile<'a> {
+    scope: &'a Scope,
+    path: SiteRelativePath,
+}
+
+impl Drop for SecretFile<'_> {
+    fn drop(&mut self) {
+        let _ = self.scope.root.remove_file(&self.path);
+    }
+}
+
+/// What a container of an application does. The application itself is the
+/// only one with a health check and a route; the others run the same release
+/// with a different fixed command.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Role {
+    App,
+    /// `./app migrate --force`, once, in the foreground.
+    Migrate,
+    Queue,
+    Schedule,
+}
+
+impl Role {
+    const fn suffix(self) -> &'static str {
+        match self {
+            Self::App => "",
+            Self::Migrate => "-migrate",
+            Self::Queue => "-queue",
+            Self::Schedule => "-schedule",
+        }
+    }
+
+    const fn label(self) -> &'static str {
+        match self {
+            Self::App => "app",
+            Self::Migrate => "migrate",
+            Self::Queue => "queue",
+            Self::Schedule => "schedule",
+        }
+    }
+
+    const fn what(self) -> &'static str {
+        match self {
+            Self::App => "docker run",
+            Self::Migrate => "the database migration",
+            Self::Queue => "docker run (queue worker)",
+            Self::Schedule => "docker run (scheduler)",
+        }
+    }
+
+    /// The fixed command; never taken from a request.
+    fn command(self, adapter: Adapter) -> Vec<String> {
+        let words: &[&str] = match self {
+            Self::App => adapter.command(),
+            Self::Migrate => &["./app", "migrate", "--force"],
+            Self::Queue => &["./app", "queue:work"],
+            Self::Schedule => &[
+                "sh",
+                "-c",
+                "while true; do ./app schedule:run; sleep 60; done",
+            ],
+        };
+        words.iter().map(|word| (*word).to_owned()).collect()
+    }
+}
+
+/// The container name of `role` for a domain.
+fn role_container(domain: &Domain, role: Role) -> String {
+    format!("{}{}", node_ingress::container_name(domain), role.suffix())
+}
+
+/// The shell text of a Laravel Rust health check: a plain HTTP request to the
+/// application's own port, no tool the image does not have.
+fn rust_health_cmd(path: &str) -> String {
+    format!(
+        "bash -c 'exec 3<>/dev/tcp/127.0.0.1/{APP_PORT} && printf \"GET {path} HTTP/1.0\\r\\nHost: localhost\\r\\n\\r\\n\" >&3 && read -r status <&3 && case \"$status\" in *\" 200\"*) exit 0;; esac; exit 1'"
+    )
 }
 
 fn run_args(
@@ -901,19 +1085,32 @@ fn run_args(
     req: &DeployRequest,
     scope: &Scope,
     release: &str,
+    role: Role,
     env_file: Option<&Path>,
 ) -> Vec<String> {
-    let container = node_ingress::container_name(&req.domain);
-    let mut args = argv(&[
-        "run",
-        "--detach",
-        "--init",
-        "--restart",
-        "unless-stopped",
-        "--name",
-    ]);
+    let rust = req.adapter.is_rust();
+    let container = role_container(&req.domain, role);
+    let mut args = if role == Role::Migrate {
+        argv(&["run", "--rm", "--init", "--name"])
+    } else {
+        argv(&[
+            "run",
+            "--detach",
+            "--init",
+            "--restart",
+            "unless-stopped",
+            "--name",
+        ])
+    };
     args.push(container);
-    for part in [
+    // The application's own network, or the data services' network when it
+    // uses a managed database (it joins its own network right after it starts).
+    let network = if rust && req.backend_network {
+        BACKEND_NETWORK.to_owned()
+    } else {
+        node_ingress::network_name(&req.domain)
+    };
+    let mut parts: Vec<String> = vec![
         "--user".to_owned(),
         format!("{}:{}", req.uid, req.gid),
         "--cap-drop".into(),
@@ -936,48 +1133,82 @@ fn run_args(
         "--log-opt".into(),
         "max-file=3".into(),
         "--network".into(),
-        node_ingress::network_name(&req.domain),
+        network,
         "--label".into(),
         format!("{LABEL_APP}={}", req.domain),
         "--label".into(),
         format!("{LABEL_RELEASE}={release}"),
-        "--mount".into(),
+    ];
+    if role != Role::App {
+        parts.push("--label".into());
+        parts.push(format!("{LABEL_ROLE}={}", role.label()));
+    }
+    parts.extend([
+        "--mount".to_owned(),
         format!(
             "type=bind,source={},target=/app,readonly",
             scope.dir.join("releases").join(release).display()
         ),
         "--mount".into(),
+        // A Laravel Rust application keeps its state in `storage/` next to the
+        // binary; the empty directory is part of the artifact (the mount point).
         format!(
-            "type=bind,source={},target=/data",
-            scope.dir.join("data").display()
+            "type=bind,source={},target={}",
+            scope.dir.join("data").display(),
+            if rust { "/app/storage" } else { "/data" }
         ),
         "--workdir".into(),
         "/app".into(),
-        "--env".into(),
-        "NODE_ENV=production".into(),
-        "--env".into(),
-        "HOST=0.0.0.0".into(),
-        "--env".into(),
-        format!("PORT={APP_PORT}"),
-        "--env".into(),
-        "HOME=/tmp".into(),
-        "--env".into(),
-        "WCP_DATA_DIR=/data".into(),
-        "--health-cmd".into(),
-        format!(
-            "node -e \"fetch('http://127.0.0.1:{APP_PORT}/').then(r=>process.exit(r.status<500?0:1)).catch(()=>process.exit(1))\""
-        ),
-        "--health-interval".into(),
-        "10s".into(),
-        "--health-timeout".into(),
-        "5s".into(),
-        "--health-retries".into(),
-        "3".into(),
-        "--health-start-period".into(),
-        "15s".into(),
-    ] {
-        args.push(part);
+    ]);
+    if rust {
+        parts.extend([
+            "--env".to_owned(),
+            "SERVER_HOST=0.0.0.0".into(),
+            "--env".into(),
+            format!("SERVER_PORT={APP_PORT}"),
+            "--env".into(),
+            "APP_ENV=production".into(),
+            "--env".into(),
+            "APP_DEBUG=false".into(),
+            "--env".into(),
+            "HOME=/tmp".into(),
+        ]);
+    } else {
+        parts.extend([
+            "--env".to_owned(),
+            "NODE_ENV=production".into(),
+            "--env".into(),
+            "HOST=0.0.0.0".into(),
+            "--env".into(),
+            format!("PORT={APP_PORT}"),
+            "--env".into(),
+            "HOME=/tmp".into(),
+            "--env".into(),
+            "WCP_DATA_DIR=/data".into(),
+        ]);
     }
+    if role == Role::App {
+        let health = if rust {
+            rust_health_cmd(&req.health_path)
+        } else {
+            format!(
+                "node -e \"fetch('http://127.0.0.1:{APP_PORT}/').then(r=>process.exit(r.status<500?0:1)).catch(()=>process.exit(1))\""
+            )
+        };
+        parts.extend([
+            "--health-cmd".to_owned(),
+            health,
+            "--health-interval".into(),
+            "10s".into(),
+            "--health-timeout".into(),
+            "5s".into(),
+            "--health-retries".into(),
+            "3".into(),
+            "--health-start-period".into(),
+            "15s".into(),
+        ]);
+    }
+    args.extend(parts);
     for (name, value) in &req.env {
         args.push("--env".into());
         args.push(format!("{name}={value}"));
@@ -988,7 +1219,7 @@ fn run_args(
     }
     let _ = ctx;
     args.push(req.image.as_str().to_owned());
-    args.extend(req.adapter.command().iter().map(|word| (*word).to_owned()));
+    args.extend(role.command(req.adapter));
     args
 }
 
@@ -1127,13 +1358,23 @@ fn carry_hashed(previous: &ManagedRoot, to: &ManagedRoot) {
 
 /// Makes a new release from a build artifact: copies it and installs the
 /// production dependencies with the project's package manager in a sandbox.
+/// The files that prove a build artifact or a kept release has the layout of
+/// `adapter`.
+fn required_files(adapter: Adapter) -> Vec<&'static str> {
+    if adapter.is_rust() {
+        vec![adapter.entry()]
+    } else {
+        vec!["package.json", adapter.entry()]
+    }
+}
+
 fn install_release(
     ctx: &Context<'_>,
     req: &DeployRequest,
     scope: &Scope,
     progress: &mut Progress,
     artifact: &ManagedRoot,
-    manager: PackageManager,
+    manager: Option<PackageManager>,
     cancel: &CancellationToken,
 ) -> Result<(String, ManagedRoot), Error> {
     let id = req.request_id;
@@ -1173,6 +1414,10 @@ fn install_release(
         crate::node_build::Error::Io(io) => Error::Io(io),
         _ => Error::Project("the build artifact cannot be copied"),
     })?;
+    // A compiled application has nothing to install.
+    let Some(manager) = manager else {
+        return Ok((release_id, release));
+    };
     let release_dir = scope.dir.join("releases").join(&release_id);
     let install_name = format!("wcp-node-install-{id}");
     let mut install = sandbox_run_args(
@@ -1194,6 +1439,101 @@ fn install_release(
         });
     }
     Ok((release_id, release))
+}
+
+/// The previous container steps aside (kept, stopped, for the undo).
+fn rotate_previous(
+    ctx: &Context<'_>,
+    _domain: &Domain,
+    container: &str,
+    previous_name: &str,
+    progress: &mut Progress,
+    cancel: &CancellationToken,
+) -> Result<(), Error> {
+    docker_quiet(ctx, &argv(&["rm", "-f", previous_name]));
+    if let Some(facts) = inspect(ctx, container)? {
+        docker_ok(
+            ctx,
+            "docker rename",
+            &argv(&["rename", container, previous_name]),
+            DOCKER_TIMEOUT,
+            cancel,
+        )?;
+        progress.previous = Some(facts.status == "running");
+        docker_ok(
+            ctx,
+            "docker stop",
+            &argv(&["stop", "--time", STOP_GRACE, previous_name]),
+            Duration::from_secs(90),
+            cancel,
+        )?;
+    }
+    Ok(())
+}
+
+/// The queue worker and the scheduler of a Laravel Rust application: the same
+/// release as the application, replaced one by one with the old container kept
+/// aside until the deploy commits. A role the deploy does not ask for is
+/// stopped and removed, so a switched-off worker does not keep running.
+fn replace_companions(
+    ctx: &Context<'_>,
+    req: &DeployRequest,
+    scope: &Scope,
+    release: &str,
+    env_file: Option<&Path>,
+    progress: &mut Progress,
+    cancel: &CancellationToken,
+) -> Result<(), Error> {
+    for (role, wanted) in [(Role::Queue, req.queue), (Role::Schedule, req.schedule)] {
+        let name = role_container(&req.domain, role);
+        let previous = format!("{name}-previous");
+        docker_quiet(ctx, &argv(&["rm", "-f", &previous]));
+        if let Some(facts) = inspect(ctx, &name)? {
+            docker_ok(
+                ctx,
+                "docker rename",
+                &argv(&["rename", &name, &previous]),
+                DOCKER_TIMEOUT,
+                cancel,
+            )?;
+            progress.companions.push(CompanionProgress {
+                role,
+                previous: Some(facts.status == "running"),
+                started: false,
+            });
+            docker_ok(
+                ctx,
+                "docker stop",
+                &argv(&["stop", "--time", STOP_GRACE, &previous]),
+                Duration::from_secs(90),
+                cancel,
+            )?;
+        }
+        if wanted {
+            let output = docker(
+                ctx,
+                &run_args(ctx, req, scope, release, role, env_file),
+                Duration::from_secs(120),
+                cancel,
+            )?;
+            // Whatever `docker run` left under this name is the deploy's to undo.
+            match progress.companions.iter_mut().find(|c| c.role == role) {
+                Some(existing) => existing.started = true,
+                None => progress.companions.push(CompanionProgress {
+                    role,
+                    previous: None,
+                    started: true,
+                }),
+            }
+            if !exited_ok(&output) {
+                return Err(Error::Docker {
+                    step: role.what(),
+                    diagnostics: SubprocessDiagnostics::from_output(ctx.docker_program, &output),
+                });
+            }
+        }
+    }
+    Ok(())
 }
 
 fn deploy_steps(
@@ -1218,19 +1558,26 @@ fn deploy_steps(
                 .engine_state
                 .open_managed_dir(&rel(format!("node-build/{hash}/artifacts/{build_id}")))
                 .map_err(|_| Error::Project("the build artifact does not exist"))?;
-            let manager = PackageManager::detect(&artifact).map_err(|_| {
-                Error::Project(
-                    "the build artifact is not a server build (build it with server: true)",
-                )
-            })?;
-            for needed in ["package.json", req.adapter.entry()] {
-                if !artifact.exists(&rel(needed)) {
-                    return Err(Error::Project(
+            // A Rust artifact is the whole release: nothing is installed.
+            let manager = if req.adapter.is_rust() {
+                None
+            } else {
+                Some(PackageManager::detect(&artifact).map_err(|_| {
+                    Error::Project(
                         "the build artifact is not a server build (build it with server: true)",
-                    ));
+                    )
+                })?)
+            };
+            for needed in required_files(req.adapter) {
+                if !artifact.exists(&rel(needed)) {
+                    return Err(Error::Project(if req.adapter.is_rust() {
+                        "the build artifact is not a Rust build (build it with kind: rust)"
+                    } else {
+                        "the build artifact is not a server build (build it with server: true)"
+                    }));
                 }
             }
-            (Some(artifact), Some(manager))
+            (Some(artifact), manager)
         }
         DeploySource::Release(_) => (None, None),
     };
@@ -1273,7 +1620,7 @@ fn deploy_steps(
         .set_mode(&rel("data"), 0o750)
         .map_err(Error::Io)?;
     let (release_id, release) = match (&artifact, manager) {
-        (Some(artifact), Some(manager)) => {
+        (Some(artifact), manager) => {
             install_release(ctx, req, scope, progress, artifact, manager, cancel)?
         }
         _ => {
@@ -1284,7 +1631,7 @@ fn deploy_steps(
                 .root
                 .open_managed_dir(&rel(format!("releases/{kept}")))
                 .map_err(|_| Error::Project("the release does not exist (it was removed)"))?;
-            for needed in ["package.json", req.adapter.entry()] {
+            for needed in required_files(req.adapter) {
                 if !release.exists(&rel(needed)) {
                     return Err(Error::Project("the release is incomplete"));
                 }
@@ -1328,31 +1675,11 @@ fn deploy_steps(
         });
     }
 
-    // 3. The previous container steps aside (kept, stopped, for the undo).
-    docker_quiet(ctx, &argv(&["rm", "-f", &previous_name]));
-    if let Some(facts) = inspect(ctx, &container)? {
-        docker_ok(
-            ctx,
-            "docker rename",
-            &argv(&["rename", &container, &previous_name]),
-            DOCKER_TIMEOUT,
-            cancel,
-        )?;
-        progress.previous = Some(facts.status == "running");
-        docker_ok(
-            ctx,
-            "docker stop",
-            &argv(&["stop", "--time", STOP_GRACE, &previous_name]),
-            Duration::from_secs(90),
-            cancel,
-        )?;
-    }
-
     // 4. The new container. Secrets reach it through a root-only env file that
-    //    is removed as soon as the container exists.
+    //    is removed when the deploy ends (the guard), on every path.
     let secrets_rel = rel(format!("secrets/{id}.env"));
     let env_path = scope.dir.join("secrets").join(format!("{id}.env"));
-    let env_file = if req.secret_env.is_empty() {
+    let _secret_file = if req.secret_env.is_empty() {
         None
     } else {
         let mut text = String::new();
@@ -1363,24 +1690,91 @@ fn deploy_steps(
             .root
             .write_atomic_private(&secrets_rel, text.as_bytes())
             .map_err(Error::Io)?;
-        Some(env_path.as_path())
+        Some(SecretFile {
+            scope,
+            path: secrets_rel,
+        })
     };
+    let env_file = _secret_file.is_some().then_some(env_path.as_path());
+    if req.backend_network {
+        let exists = docker(
+            ctx,
+            &argv(&[
+                "network",
+                "inspect",
+                "--format",
+                "{{.Name}}",
+                BACKEND_NETWORK,
+            ]),
+            DOCKER_TIMEOUT,
+            cancel,
+        )?;
+        if !exited_ok(&exists) {
+            return Err(Error::Conflict(
+                "the managed stack's backend network does not exist",
+            ));
+        }
+    }
+
+    // 3b. The database migration runs in a one-shot container of the new
+    //     release while the previous application still serves. A migration
+    //     that already ran is not undone by a later failure; the caller is
+    //     told (the deploy fails after it, not before).
+    if req.migrate {
+        docker_quiet(
+            ctx,
+            &argv(&["rm", "-f", &role_container(domain, Role::Migrate)]),
+        );
+        let migrated = docker(
+            ctx,
+            &run_args(ctx, req, scope, &release_id, Role::Migrate, env_file),
+            MIGRATE_TIMEOUT,
+            cancel,
+        );
+        let migrated = match migrated {
+            Ok(output) => output,
+            Err(error) => {
+                docker_quiet(
+                    ctx,
+                    &argv(&["rm", "-f", &role_container(domain, Role::Migrate)]),
+                );
+                return Err(error);
+            }
+        };
+        if !exited_ok(&migrated) {
+            docker_quiet(
+                ctx,
+                &argv(&["rm", "-f", &role_container(domain, Role::Migrate)]),
+            );
+            return Err(Error::Docker {
+                step: Role::Migrate.what(),
+                diagnostics: SubprocessDiagnostics::from_output(ctx.docker_program, &migrated),
+            });
+        }
+    }
+    rotate_previous(ctx, domain, &container, &previous_name, progress, cancel)?;
     let started = docker(
         ctx,
-        &run_args(ctx, req, scope, &release_id, env_file),
+        &run_args(ctx, req, scope, &release_id, Role::App, env_file),
         Duration::from_secs(120),
         cancel,
-    );
-    if env_file.is_some() {
-        let _ = scope.root.remove_file(&secrets_rel);
-    }
-    let started = started?;
+    )?;
     progress.new_container = true;
     if !exited_ok(&started) {
         return Err(Error::Docker {
             step: "docker run",
             diagnostics: SubprocessDiagnostics::from_output(ctx.docker_program, &started),
         });
+    }
+    if req.backend_network {
+        // It started on the data network; the ingress reaches it on its own.
+        docker_ok(
+            ctx,
+            "docker network connect",
+            &argv(&["network", "connect", &network, &container]),
+            DOCKER_TIMEOUT,
+            cancel,
+        )?;
     }
     wait_healthy(ctx, &container, cancel)?;
 
@@ -1391,9 +1785,22 @@ fn deploy_steps(
     activate_route(ctx, domain, &wanted, previous_route.as_deref())?;
     progress.route_changed = Some(previous_route.clone());
     probe_through_ingress(ctx, domain)?;
+    if req.adapter.is_rust() {
+        replace_companions(ctx, req, scope, &release_id, env_file, progress, cancel)?;
+    }
 
     // 6. Committed: the previous container and old releases go.
     docker_quiet(ctx, &argv(&["rm", "-f", &previous_name]));
+    for role in [Role::Queue, Role::Schedule] {
+        docker_quiet(
+            ctx,
+            &argv(&[
+                "rm",
+                "-f",
+                &format!("{}-previous", role_container(domain, role)),
+            ]),
+        );
+    }
     prune_releases(scope, &release_id);
     Ok(DeployResult {
         domain: domain.to_string(),
@@ -1454,6 +1861,22 @@ fn rollback(ctx: &Context<'_>, req: &DeployRequest, scope: &Scope, progress: &Pr
     if progress.new_container {
         clean &= docker_quiet(ctx, &argv(&["rm", "-f", &container]));
     }
+    for companion in &progress.companions {
+        let name = role_container(domain, companion.role);
+        if companion.started {
+            clean &= docker_quiet(ctx, &argv(&["rm", "-f", &name]));
+        }
+        if let Some(was_running) = companion.previous {
+            clean &= docker_quiet(ctx, &argv(&["rename", &format!("{name}-previous"), &name]));
+            if was_running {
+                clean &= docker_quiet(ctx, &argv(&["start", &name]));
+            }
+        }
+    }
+    docker_quiet(
+        ctx,
+        &argv(&["rm", "-f", &role_container(domain, Role::Migrate)]),
+    );
     if let Some(was_running) = progress.previous {
         clean &= docker_quiet(ctx, &argv(&["rename", &previous_name, &container]));
         if was_running {
@@ -1554,6 +1977,8 @@ pub fn status(ctx: &Context<'_>, domain: &Domain) -> Result<AppStatus, Error> {
             release_id: None,
             route_managed,
             releases,
+            queue: companion_state(ctx, domain, Role::Queue),
+            schedule: companion_state(ctx, domain, Role::Schedule),
         },
         Some(facts) => AppStatus {
             domain: domain.to_string(),
@@ -1568,8 +1993,20 @@ pub fn status(ctx: &Context<'_>, domain: &Domain) -> Result<AppStatus, Error> {
             release_id: (!facts.release.is_empty()).then_some(facts.release),
             route_managed,
             releases,
+            queue: companion_state(ctx, domain, Role::Queue),
+            schedule: companion_state(ctx, domain, Role::Schedule),
         },
     })
+}
+
+/// The state of a companion container: docker's own word, `absent` when there
+/// is none, `None` when docker could not be asked.
+fn companion_state(ctx: &Context<'_>, domain: &Domain, role: Role) -> Option<String> {
+    match inspect(ctx, &role_container(domain, role)) {
+        Ok(Some(facts)) => Some(facts.status),
+        Ok(None) => Some("absent".into()),
+        Err(_) => None,
+    }
 }
 
 pub fn restart(
@@ -1596,6 +2033,20 @@ pub fn restart(
                 cancel,
             )?;
             wait_healthy(ctx, &container, cancel)?;
+            // The worker and the scheduler restart with the application: they
+            // hold the same release in memory.
+            for role in [Role::Queue, Role::Schedule] {
+                let name = role_container(&req.domain, role);
+                if inspect(ctx, &name)?.is_some() {
+                    docker_ok(
+                        ctx,
+                        "docker restart",
+                        &argv(&["restart", "--time", STOP_GRACE, &name]),
+                        Duration::from_secs(90),
+                        cancel,
+                    )?;
+                }
+            }
             Ok(serde_json::to_value(RestartResult {
                 domain: req.domain.to_string(),
                 health: "healthy".into(),
@@ -1630,7 +2081,13 @@ pub fn remove(
                     route_removed = true;
                 }
             }
-            for name in [container.clone(), format!("{container}-previous")] {
+            let mut names = vec![container.clone(), format!("{container}-previous")];
+            for role in [Role::Queue, Role::Schedule, Role::Migrate] {
+                let name = role_container(domain, role);
+                names.push(format!("{name}-previous"));
+                names.push(name);
+            }
+            for name in names {
                 let output = docker(ctx, &argv(&["rm", "-f", &name]), DOCKER_TIMEOUT, cancel)?;
                 if !exited_ok(&output) && !output.stderr.text().contains("No such") {
                     return Err(Error::Docker {
@@ -1769,8 +2226,10 @@ case "$1" in
   run)
     case "$*" in
       *"npm ci"*|*"corepack pnpm install"*|*"yarn install"*) [ -f "$C/fail-install" ] && exit 1; exit 0 ;;
+      *"migrate --force"*) if [ -f "$C/fail-migrate" ]; then echo "migration boom" >&2; exit 1; fi; exit 0 ;;
       *"--detach"*)
         [ -f "$C/fail-run" ] && exit 1
+        case "$name" in *-queue) [ -f "$C/fail-queue" ] && exit 1 ;; esac
         health=healthy; [ -f "$C/unhealthy" ] && health=unhealthy
         rel=
         for arg in "$@"; do case "$arg" in wcp.node-release=*) rel="${{arg#wcp.node-release=}}" ;; esac; done
@@ -2568,5 +3027,330 @@ exit 0"#,
             .unwrap();
         assert!(!removed.route_removed);
         assert!(h.route().unwrap().contains("respond"));
+    }
+
+    // ── Laravel Rust ─────────────────────────────────────────────────────
+
+    const RUST_BUILD: &str = "123e4567-e89b-12d3-a456-4266141740bb";
+    const RUST_IMAGE: &str = "docker.io/library/debian@sha256";
+
+    fn rust_artifact(h: &Host, id: &str) {
+        let hash = crate::transaction::resource_lock::canonical_hash(Path::new(ROOT));
+        let artifact = h.state.join(format!("node-build/{hash}/artifacts/{id}"));
+        fs::create_dir_all(artifact.join("storage")).unwrap();
+        fs::create_dir_all(artifact.join("public")).unwrap();
+        fs::write(artifact.join("app"), "ELF").unwrap();
+        fs::write(artifact.join("public/robots.txt"), "x").unwrap();
+    }
+
+    fn rust_plan(extra: &str) -> String {
+        format!(
+            r#"{{"domain":"{DOMAIN}","projectRoot":"{ROOT}","buildId":"{RUST_BUILD}","image":"{RUST_IMAGE}:{DIGEST}","uid":1000,"gid":1000,"adapter":"laravel-rust"{extra}}}"#
+        )
+    }
+
+    fn rust_deploy(h: &Host, extra: &str, id: &str) -> Result<DeployResult, Error> {
+        let request = DeployRequest::parse(&rust_plan(extra), id, None).unwrap();
+        h.run(|ctx| deploy(ctx, &request, &CancellationToken::default()))
+    }
+
+    const ALL: &str = r#","migrate":true,"queue":true,"schedule":true,"backendNetwork":true,"secretEnv":{"APP_KEY":"base64:s3cret","DATABASE_URL":"postgres://u:p@postgres-18/db"}"#;
+
+    fn run_calls(h: &Host) -> Vec<String> {
+        h.calls()
+            .into_iter()
+            .filter(|c| c.starts_with("run "))
+            .collect()
+    }
+
+    #[test]
+    fn the_rust_fields_belong_to_laravel_rust_only() {
+        let ok = |extra: &str| DeployRequest::parse(&rust_plan(extra), ID, None);
+        assert!(ok("").is_ok());
+        assert!(ok(ALL).is_ok());
+        assert!(ok(r#","healthPath":"/health/ready""#).is_ok());
+        for path in ["up", "/a b", "/a?x=1", "/../x", "//x", "/x//y", "/ü"] {
+            assert_eq!(
+                ok(&format!(r#","healthPath":"{path}""#)).unwrap_err(),
+                RequestError::InvalidHealthPath,
+                "{path}"
+            );
+        }
+        for field in [
+            r#","migrate":true"#,
+            r#","queue":true"#,
+            r#","schedule":true"#,
+            r#","backendNetwork":true"#,
+            r#","healthPath":"/up""#,
+        ] {
+            assert_eq!(
+                DeployRequest::parse(&plan(field), ID, None).unwrap_err(),
+                RequestError::InvalidAdapter,
+                "{field}"
+            );
+        }
+        for name in ["SERVER_HOST", "SERVER_PORT"] {
+            assert_eq!(
+                ok(&format!(r#","env":{{"{name}":"1"}}"#)).unwrap_err(),
+                RequestError::InvalidEnv
+            );
+        }
+    }
+
+    #[test]
+    fn a_rust_release_is_migrated_first_and_runs_with_a_worker_and_a_scheduler() {
+        let h = host();
+        rust_artifact(&h, RUST_BUILD);
+        h.mark("net-wcp_backend");
+        let result = rust_deploy(&h, ALL, ID).unwrap();
+        assert_eq!(result.health, "healthy");
+
+        let runs = run_calls(&h);
+        assert_eq!(runs.len(), 4, "{runs:?}");
+        assert!(
+            !h.calls().iter().any(|c| c.contains("wcp-node-install")),
+            "nothing is installed"
+        );
+        let (migrate, app, queue, schedule) = (&runs[0], &runs[1], &runs[2], &runs[3]);
+        assert!(
+            migrate.contains("--rm") && migrate.contains(&format!("--name {}-migrate", name())),
+            "{migrate}"
+        );
+        assert!(migrate.ends_with(" ./app migrate --force"), "{migrate}");
+        assert!(migrate.contains("--network wcp_backend"), "{migrate}");
+        assert!(
+            migrate.contains("--env-file"),
+            "the secrets reach the migration through the file"
+        );
+        assert!(app.contains("--detach") && app.ends_with(" ./app"), "{app}");
+        for flag in [
+            "--read-only",
+            "--cap-drop ALL",
+            "--user 1000:1000",
+            "SERVER_HOST=0.0.0.0",
+            "SERVER_PORT=4321",
+            "APP_ENV=production",
+            "APP_DEBUG=false",
+            "target=/app,readonly",
+            "target=/app/storage",
+            "--network wcp_backend",
+            "/dev/tcp/127.0.0.1/4321",
+            "GET /up HTTP/1.0",
+        ] {
+            assert!(app.contains(flag), "{flag} missing in {app}");
+        }
+        assert!(
+            !app.contains("NODE_ENV") && !app.contains("s3cret"),
+            "{app}"
+        );
+        assert!(
+            queue.ends_with(" ./app queue:work") && queue.contains("wcp.node-role=queue"),
+            "{queue}"
+        );
+        assert!(
+            schedule.contains("while true; do ./app schedule:run; sleep 60; done"),
+            "{schedule}"
+        );
+        assert!(!queue.contains("--health-cmd") && !schedule.contains("--health-cmd"));
+
+        // The application joins its own network next to the backend one.
+        assert!(h.calls().iter().any(|c| c
+            == &format!("network connect wcp-node-{DOMAIN} {}", name())
+            || c.starts_with("network connect") && c.ends_with(&name())));
+        // Companions run the same release; the secret file is gone.
+        let release = result.release_id.to_string();
+        for role in ["queue", "schedule"] {
+            let container = h.container(&format!("{}-{role}", name())).unwrap();
+            assert!(
+                container.starts_with("running|") && container.contains(&release),
+                "{container}"
+            );
+        }
+        let secrets = h.state.join(format!("node-app/{DOMAIN}/secrets"));
+        assert_eq!(fs::read_dir(secrets).unwrap().count(), 0);
+        let status = h
+            .run(|ctx| status(ctx, &Domain::parse(DOMAIN).unwrap()))
+            .unwrap();
+        assert_eq!(
+            (status.queue.as_deref(), status.schedule.as_deref()),
+            (Some("running"), Some("running"))
+        );
+    }
+
+    #[test]
+    fn the_migration_runs_before_the_old_application_steps_aside() {
+        let h = host();
+        rust_artifact(&h, RUST_BUILD);
+        h.mark("net-wcp_backend");
+        rust_deploy(&h, ALL, ID).unwrap();
+        let before = h.calls().len();
+        rust_deploy(&h, ALL, ID2).unwrap();
+        let second: Vec<String> = h.calls().into_iter().skip(before).collect();
+        let index = |needle: &str| {
+            second
+                .iter()
+                .position(|c| c.contains(needle))
+                .unwrap_or_else(|| panic!("{needle} in {second:?}"))
+        };
+        assert!(
+            index("migrate --force") < index("rename"),
+            "the old application serves during the migration: {second:?}"
+        );
+    }
+
+    #[test]
+    fn a_failed_migration_leaves_the_running_release_and_every_container_alone() {
+        let h = host();
+        rust_artifact(&h, RUST_BUILD);
+        h.mark("net-wcp_backend");
+        let first = rust_deploy(&h, ALL, ID).unwrap();
+        h.mark("fail-migrate");
+        let error = rust_deploy(&h, ALL, ID2).unwrap_err();
+        let (code, message) = error.protocol();
+        assert_eq!(code, ErrorCode::SubprocessFailed);
+        assert!(
+            message.starts_with("the database migration failed"),
+            "{message}"
+        );
+        let app = h.container(&name()).unwrap();
+        assert!(
+            app.starts_with("running|") && app.contains(&first.release_id.to_string()),
+            "{app}"
+        );
+        assert!(
+            h.container(&format!("{}-previous", name())).is_none(),
+            "the application never stepped aside"
+        );
+        assert!(
+            h.container(&format!("{}-queue", name()))
+                .unwrap()
+                .starts_with("running|")
+        );
+        let releases = fs::read_dir(h.state.join(format!("node-app/{DOMAIN}/releases")))
+            .unwrap()
+            .count();
+        assert_eq!(releases, 1, "the new release was removed");
+        let secrets = h.state.join(format!("node-app/{DOMAIN}/secrets"));
+        assert_eq!(
+            fs::read_dir(secrets).unwrap().count(),
+            0,
+            "the secret file is removed on a failure too"
+        );
+    }
+
+    #[test]
+    fn a_worker_that_does_not_start_puts_the_previous_one_and_the_application_back() {
+        let h = host();
+        rust_artifact(&h, RUST_BUILD);
+        h.mark("net-wcp_backend");
+        let first = rust_deploy(&h, ALL, ID).unwrap();
+        h.mark("fail-queue");
+        let error = rust_deploy(&h, ALL, ID2).unwrap_err();
+        assert_eq!(error.protocol().0, ErrorCode::SubprocessFailed);
+        assert!(
+            error.protocol().1.contains("queue worker"),
+            "{:?}",
+            error.protocol()
+        );
+        for container in [
+            name(),
+            format!("{}-queue", name()),
+            format!("{}-schedule", name()),
+        ] {
+            let text = h.container(&container).unwrap_or_default();
+            assert!(
+                text.starts_with("running|") && text.contains(&first.release_id.to_string()),
+                "{container}: {text}"
+            );
+        }
+        assert!(h.container(&format!("{}-previous", name())).is_none());
+        assert!(h.route().is_some_and(|route| node_ingress::is_managed(
+            &Domain::parse(DOMAIN).unwrap(),
+            &route
+        )));
+    }
+
+    #[test]
+    fn switching_the_worker_off_stops_it_and_a_missing_backend_network_is_refused() {
+        let h = host();
+        rust_artifact(&h, RUST_BUILD);
+        // The data network is not there: refused before anything changes.
+        let error = rust_deploy(&h, r#","backendNetwork":true"#, ID).unwrap_err();
+        assert!(
+            error.protocol().1.contains("backend network"),
+            "{:?}",
+            error.protocol()
+        );
+        assert!(h.container(&name()).is_none());
+
+        h.mark("net-wcp_backend");
+        rust_deploy(&h, ALL, ID2).unwrap();
+        assert!(h.container(&format!("{}-queue", name())).is_some());
+        rust_deploy(&h, r#","backendNetwork":true,"schedule":true"#, ID3).unwrap();
+        assert!(
+            h.container(&format!("{}-queue", name())).is_none(),
+            "the worker was switched off"
+        );
+        assert!(h.container(&format!("{}-schedule", name())).is_some());
+    }
+
+    #[test]
+    fn restart_and_remove_reach_the_companions() {
+        let h = host();
+        rust_artifact(&h, RUST_BUILD);
+        h.mark("net-wcp_backend");
+        rust_deploy(&h, ALL, ID).unwrap();
+        let request =
+            DomainRequest::parse(&format!(r#"{{"domain":"{DOMAIN}"}}"#), ID2, None).unwrap();
+        h.run(|ctx| restart(ctx, &request, &CancellationToken::default()))
+            .unwrap();
+        for role in ["queue", "schedule"] {
+            assert!(
+                h.calls()
+                    .iter()
+                    .any(|c| c == &format!("restart --time 20 {}-{role}", name())),
+                "{role} restarted: {:?}",
+                h.calls()
+            );
+        }
+        let request =
+            DomainRequest::parse(&format!(r#"{{"domain":"{DOMAIN}"}}"#), ID3, None).unwrap();
+        h.run(|ctx| remove(ctx, &request, &CancellationToken::default()))
+            .unwrap();
+        for container in [
+            name(),
+            format!("{}-queue", name()),
+            format!("{}-schedule", name()),
+        ] {
+            assert!(h.container(&container).is_none(), "{container}");
+        }
+    }
+
+    #[test]
+    fn a_node_artifact_is_not_a_rust_release_and_the_other_way_round() {
+        let h = host();
+        // The Node artifact has no `app`.
+        let request =
+            DeployRequest::parse(&rust_plan("").replace(RUST_BUILD, BUILD), ID, None).unwrap();
+        let error = h
+            .run(|ctx| deploy(ctx, &request, &CancellationToken::default()))
+            .unwrap_err();
+        assert!(
+            error.protocol().1.contains("not a Rust build"),
+            "{:?}",
+            error.protocol()
+        );
+        // A Rust artifact has no entry.mjs.
+        rust_artifact(&h, RUST_BUILD);
+        let request =
+            DeployRequest::parse(&plan("").replace(BUILD, RUST_BUILD), ID2, None).unwrap();
+        let error = h
+            .run(|ctx| deploy(ctx, &request, &CancellationToken::default()))
+            .unwrap_err();
+        assert!(
+            error.protocol().1.contains("not a server build"),
+            "{:?}",
+            error.protocol()
+        );
     }
 }

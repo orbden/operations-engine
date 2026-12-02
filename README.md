@@ -56,6 +56,10 @@ its authoritative operation list. The current source includes:
 - Node applications: `node.build` (npm, pnpm or Yarn classic build in a throw-away, digest-pinned
   container), `node.deployApp`, `node.appStatus`, `node.restartApp` and
   `node.removeApp` (one container per application; `node.deployApp` can also start a kept release again as a rollback).
+- Laravel Rust (beta): `node.build` with `kind: "rust"` (asset step, then `cargo build --release --locked`
+  with memory, processor and time limits derived from the server; a server without room is refused with
+  `insufficient_resources`) and `node.deployApp` with `adapter: "laravel-rust"` (optional migration before
+  the swap, queue worker, scheduler, managed database network).
 - `stack.ensureDataService` starts one PostgreSQL line of the managed stack;
   `stack.stopDataService` stops one only when it holds no database and no
   table of its own; `db.provisionPostgresUser` grants the role the `public`
