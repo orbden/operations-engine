@@ -143,6 +143,7 @@ pub mod system_base_packages;
 pub mod system_docker_access;
 #[cfg(unix)]
 pub mod system_install_docker;
+pub mod system_netdata;
 #[cfg(unix)]
 pub mod system_service;
 #[cfg(target_os = "linux")]

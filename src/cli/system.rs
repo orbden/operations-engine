@@ -16,6 +16,14 @@ pub enum SystemCommand {
         idempotency_key: Option<String>,
     },
 
+    /// Install the Netdata monitoring agent, listening on localhost only.
+    InstallNetdata {
+        #[arg(long = "request-id")]
+        request_id: String,
+        #[arg(long = "idempotency-key")]
+        idempotency_key: Option<String>,
+    },
+
     /// Install whichever base distribution packages the host lacks.
     InstallBasePackages {
         #[arg(long = "request-id")]
@@ -281,6 +289,7 @@ impl SystemCommand {
             Self::ActivateAutoupdatesConfig { .. } => "system.activateAutoupdatesConfig",
             Self::InstallAutoupdates { .. } => "system.installAutoupdates",
             Self::InstallBasePackages { .. } => "system.installBasePackages",
+            Self::InstallNetdata { .. } => "system.installNetdata",
             Self::InstallDocker { .. } => "system.installDocker",
             Self::GrantDockerAccess { .. } => "system.grantDockerAccess",
             Self::StartDocker { .. } => "system.startDocker",
