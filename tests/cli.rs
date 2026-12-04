@@ -200,6 +200,7 @@ fn capabilities_describe_only_implemented_operations() {
             "agent.validate",
             "system.activateAutoupdatesConfig",
             "system.installAutoupdates",
+            "system.installBasePackages",
             "system.installDocker",
             "system.grantDockerAccess",
             "system.startDocker",

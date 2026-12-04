@@ -2297,3 +2297,10 @@ Clients must still obtain offline/all-prior-clients-stopped confirmation and
 `system grant-docker-access --user NAME --request-id UUID [--idempotency-key KEY]` adds one local account to the `docker` group. A server whose SSH user is not root needs this after `system.installDocker`. Membership of `docker` equals root on the host, so the install never does it: the client asks the user and calls this operation on its own.
 
 The account must be in `/etc/passwd` (`NOT_FOUND` otherwise) and the `docker` group in `/etc/group` (`DEPENDENCY_UNAVAILABLE` otherwise); neither is created. `root` and a member are success with `changed: false`. The only subprocess is `usermod -aG docker NAME`, and the group file is read again before success is reported (`SUBPROCESS_FAILED` when the account is still not a member). Sessions opened earlier keep their old groups, so the client reconnects. The result is `{user, changed, completedAtUnixSecs}`. One lock and an audit record in the `system-docker-access` scope; an interrupted request can be repeated, because adding a member twice changes nothing. To undo: `gpasswd -d NAME docker`.
+
+## `system.installBasePackages`
+
+`system install-base-packages` installs whichever of a fixed list of apt packages
+the host lacks: `ca-certificates curl git cron python3 openssl bind9-dnsutils tar
+gzip`. Nothing from the request is installed. The result is `{installed,
+completedAtUnixSecs}`; `installed` is empty on a complete host.

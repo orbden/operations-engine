@@ -263,6 +263,7 @@ pub const OPERATIONS: &[&str] = &[
     "agent.validate",
     "system.activateAutoupdatesConfig",
     "system.installAutoupdates",
+    "system.installBasePackages",
     "system.installDocker",
     "system.grantDockerAccess",
     "system.startDocker",
