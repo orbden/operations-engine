@@ -849,6 +849,7 @@ fn recover_deploy(
         docker: "docker",
         timing: Timing::PRODUCTION,
         owner,
+        refresh_site_configs: None,
     };
     match stack_deploy::recover(&context, interrupted, holder, &CancellationToken::default()) {
         Ok(result) => Response::success(RECOVER, result),
@@ -948,12 +949,33 @@ fn deploy(
             "stack directory is unavailable",
         ));
     };
+    let log_root = crate::site::TrustedRoot::parse(RUNTIME_LOG_DIR).ok();
+    let refresh = |cancel: &CancellationToken| {
+        use crate::stack_service;
+        let Some(log_root) = &log_root else {
+            return stack_service::SiteConfigRefresh::unreadable();
+        };
+        stack_service::refresh_site_cache_headers(
+            &stack_service::Context {
+                engine_state: &engine_state,
+                runtime_root: &config.runtime_root,
+                site_services_root: &config.site_services_root,
+                log_root,
+                chown_logs: true,
+                stack_dir: stack_root.as_path(),
+                docker: "docker",
+                health: stack_service::HealthWait::PRODUCTION,
+            },
+            cancel,
+        )
+    };
     let context = Context {
         engine_state: &engine_state,
         stack_root: &stack_root,
         docker: "docker",
         timing: Timing::PRODUCTION,
         owner,
+        refresh_site_configs: Some(&refresh),
     };
     match stack_deploy::execute(&context, &request, &CancellationToken::default()) {
         Ok(result) => Response::success(OPERATION, result),

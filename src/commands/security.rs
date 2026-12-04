@@ -199,6 +199,7 @@ fn docker_image_replace(
         docker: "docker",
         timing: Timing::PRODUCTION,
         owner,
+        refresh_site_configs: None,
     };
     match patch::execute(&context, &request, &CancellationToken::default()) {
         Ok(result) => Response::success(OPERATION, result),

@@ -2033,3 +2033,96 @@ fn moving_a_site_to_another_pool_carries_its_ini_files() {
     // Only the owner's settings travel: the rest is regenerated.
     assert!(!target.join("run").exists() && !target.join("open-basedir.ini").exists());
 }
+
+/// A site `Caddyfile` as earlier releases wrote it, with a later edit.
+fn legacy_caddyfile(port: u16) -> String {
+    let current = sample_caddyfile(port);
+    assert!(current.contains(STATIC_CACHE));
+    format!(
+        "{}\n# kept\n",
+        current.replacen(STATIC_CACHE, LEGACY_STATIC_CACHE, 1)
+    )
+}
+
+fn put_site(fixture: &Fixture, domain: &str, text: &str) -> PathBuf {
+    let dir = fixture
+        .site_services_root
+        .as_path()
+        .join("fp1-php83")
+        .join(domain);
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("Caddyfile"), text).unwrap();
+    dir.join("Caddyfile")
+}
+
+#[test]
+fn immutable_is_only_for_hashed_vite_assets() {
+    let text = sample_caddyfile(9000);
+    assert!(
+        text.contains("header @static Cache-Control \"public, max-age=3600, must-revalidate\"")
+    );
+    assert!(text.contains("header @hashed Cache-Control \"public, max-age=31536000, immutable\""));
+    assert!(!text.contains("header @static Cache-Control \"public, max-age=31536000"));
+    assert!(text.contains("path_regexp /build/assets/[^/]+-[A-Za-z0-9_-]{8}\\."));
+}
+
+#[test]
+fn refresh_replaces_the_legacy_block_once_and_keeps_other_edits() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let fixture = Fixture::new(0);
+    let site = put_site(&fixture, "a.test", &legacy_caddyfile(9000));
+    let own = "# my own rules\n";
+    let untouched = put_site(&fixture, "b.test", own);
+
+    let report = refresh_site_cache_headers(&fixture.ctx(), &CancellationToken::default());
+
+    assert_eq!(report.updated, ["a.test"]);
+    assert!(report.failed.is_empty() && !report.incomplete);
+    let text = fs::read_to_string(&site).unwrap();
+    assert_eq!(text, format!("{}\n# kept\n", sample_caddyfile(9000)));
+    assert_eq!(fs::read_to_string(untouched).unwrap(), own);
+    assert!(fixture.calls().iter().any(|c| c.contains("s6-svc -r")));
+    assert!(
+        fixture
+            .calls()
+            .iter()
+            .any(|c| c.contains(" frankenphp validate "))
+    );
+
+    let again = refresh_site_cache_headers(&fixture.ctx(), &CancellationToken::default());
+    assert_eq!(again, SiteConfigRefresh::default());
+}
+
+#[test]
+fn refresh_puts_the_prior_file_back_when_the_site_does_not_answer() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let fixture = Fixture::new(0);
+    let prior = legacy_caddyfile(9000);
+    let site = put_site(&fixture, "a.test", &prior);
+    // A running pool whose readiness probe fails.
+    fs::write(
+        &fixture.docker,
+        "#!/bin/sh\ncase \"$*\" in\n*' ps -q '*) echo c0ffee ;;\n*http_code*) exit 1 ;;\nesac\n",
+    )
+    .unwrap();
+
+    let report = refresh_site_cache_headers(&fixture.ctx(), &CancellationToken::default());
+
+    assert_eq!(report.failed, ["a.test"]);
+    assert!(report.updated.is_empty());
+    assert_eq!(fs::read_to_string(site).unwrap(), prior);
+}
+
+#[test]
+fn refresh_of_a_stopped_pool_only_writes_the_file() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let fixture = Fixture::new(0);
+    fs::write(fixture.base.join("running"), "").unwrap();
+    let site = put_site(&fixture, "a.test", &legacy_caddyfile(9000));
+
+    let report = refresh_site_cache_headers(&fixture.ctx(), &CancellationToken::default());
+
+    assert_eq!(report.updated, ["a.test"]);
+    assert!(fs::read_to_string(site).unwrap().contains(STATIC_CACHE));
+    assert!(!fixture.calls().iter().any(|c| c.contains(" exec ")));
+}
