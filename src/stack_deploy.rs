@@ -45,6 +45,7 @@ use crate::{
         ProcessTermination, SubprocessDiagnostics,
     },
     site::{SiteRelativePath, TrustedRoot},
+    stack_service::SiteConfigRefresh,
     transaction::{
         IdempotencyKey, RequestId,
         audit::{self, AuditRecord},
@@ -413,6 +414,9 @@ pub struct DeployResult {
     /// Names only, so the record stays safe to log and replay.
     #[serde(default)]
     pub generated_env_keys: Vec<String>,
+    /// Site process configs this deploy brought to the current cache rules.
+    #[serde(default)]
+    pub site_configs: SiteConfigRefresh,
     pub completed_at_unix_secs: u64,
 }
 
@@ -447,6 +451,10 @@ pub struct Context<'a> {
     /// holds the stack, as when the control panel wrote them itself. `None`
     /// leaves them root-owned.
     pub owner: Option<(u32, u32)>,
+    /// Runs once the stack is up, still under the stack lock: brings the
+    /// per-site configs, which no stack file covers, up to date. A site it
+    /// could not update is reported, never a failed deploy.
+    pub refresh_site_configs: Option<&'a dyn Fn(&CancellationToken) -> SiteConfigRefresh>,
 }
 
 // ── Errors ─────────────────────────────────────────────────────────────────
@@ -1144,12 +1152,18 @@ fn deploy(
         .collect();
     images.sort_by(|a, b| a.service.cmp(&b.service));
 
+    let site_configs = ctx
+        .refresh_site_configs
+        .map(|refresh| refresh(cancel))
+        .unwrap_or_default();
+
     Ok(DeployResult {
         changed,
         recovered_interrupted,
         services,
         images,
         generated_env_keys,
+        site_configs,
         completed_at_unix_secs: SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
@@ -1553,6 +1567,7 @@ exit 2
                     poll_interval: Duration::from_millis(20),
                 },
                 owner: Some(current_owner()),
+                refresh_site_configs: None,
             };
             recover(
                 &ctx,
@@ -1583,6 +1598,7 @@ exit 2
                     poll_interval: Duration::from_millis(20),
                 },
                 owner: Some(current_owner()),
+                refresh_site_configs: None,
             };
             let request = Request::parse(json, id, key).unwrap();
             execute(&ctx, &request, &CancellationToken::default())

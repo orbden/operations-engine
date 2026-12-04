@@ -29,6 +29,39 @@ pub(super) fn service_rel(runtime_id: &RuntimeId, domain: &Domain, file: &str) -
     SiteRelativePath::parse(path).expect("validated runtime id and domain form a valid path")
 }
 
+/// The cache rules of a site's static files.
+///
+/// `immutable` is only right for a URL that changes whenever its content
+/// does. The one layout that proves it from the URL alone is Vite's default
+/// output, `build/assets/<name>-<8 character hash>.<ext>` (Laravel, Statamic).
+/// A name ending in eight lower-case letters (`admin-override.css`) reads as
+/// a word, not a hash. Everything else keeps a stable URL when its file is
+/// edited or uploaded again, including WordPress `?ver=`, Joomla's media
+/// version and Drupal's aggregates (named after the asset definitions, not
+/// the file contents), so it is cached for an hour and then revalidated.
+/// Order matters: the `@hashed` header overrides the `@static` one.
+pub(crate) const STATIC_CACHE: &str = r#"    @static {
+        file
+        path *.css *.js *.png *.jpg *.jpeg *.gif *.webp *.avif *.svg *.woff *.woff2 *.ico
+    }
+    @hashed {
+        file
+        path_regexp /build/assets/[^/]+-[A-Za-z0-9_-]{8}\.(css|js|png|jpg|jpeg|gif|webp|avif|svg|woff|woff2|ico)$
+        not path_regexp -[a-z]{8}\.[a-z0-9]+$
+    }
+    header @static Cache-Control "public, max-age=3600, must-revalidate"
+    header @hashed Cache-Control "public, max-age=31536000, immutable"
+    header @static Vary Accept-Encoding"#;
+
+/// The block every earlier release wrote: a year, `immutable`, for every
+/// static file. `refresh_site_cache_headers` replaces exactly this text.
+pub(crate) const LEGACY_STATIC_CACHE: &str = r#"    @static {
+        file
+        path *.css *.js *.png *.jpg *.jpeg *.gif *.webp *.avif *.svg *.woff *.woff2 *.ico
+    }
+    header @static Cache-Control "public, max-age=31536000, immutable"
+    header @static Vary Accept-Encoding"#;
+
 /// Ported verbatim from the control panel's
 /// `sites::build_site_process_caddyfile` so the engine, not the panel, is
 /// the single generator of this file's bytes (brief decision 3).
@@ -55,15 +88,7 @@ pub(crate) fn site_process_caddyfile(
         lines.push("    }".into());
     }
     lines.push(String::new());
-    lines.push("    @static {".into());
-    lines.push("        file".into());
-    lines.push(
-        "        path *.css *.js *.png *.jpg *.jpeg *.gif *.webp *.avif *.svg *.woff *.woff2 *.ico"
-            .into(),
-    );
-    lines.push("    }".into());
-    lines.push("    header @static Cache-Control \"public, max-age=31536000, immutable\"".into());
-    lines.push("    header @static Vary Accept-Encoding".into());
+    lines.extend(STATIC_CACHE.lines().map(str::to_owned));
     lines.push(String::new());
     lines.push("    php_server".into());
     lines.push(String::new());

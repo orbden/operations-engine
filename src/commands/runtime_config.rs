@@ -180,6 +180,7 @@ fn patch_update(
         docker: "docker",
         timing: Timing::PRODUCTION,
         owner,
+        refresh_site_configs: None,
     };
     match patch::execute(&context, &request, &CancellationToken::default()) {
         Ok(result) => Response::success(OPERATION, result),
@@ -721,6 +722,7 @@ fn run_patch_window(request_id: &str) -> Result<Response, ResponseBuildError> {
         docker: "docker",
         timing: Timing::PRODUCTION,
         owner,
+        refresh_site_configs: None,
     };
     let cancel = CancellationToken::default();
     match window::run(

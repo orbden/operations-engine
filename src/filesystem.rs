@@ -329,6 +329,22 @@ impl ManagedRoot {
         Ok(names)
     }
 
+    /// Names of the directories directly inside this root, sorted. Links and
+    /// names that are not UTF-8 are skipped, as in `file_names`.
+    pub fn dir_names(&self) -> io::Result<Vec<String>> {
+        let mut names = Vec::new();
+        for entry in self.directory.entries()? {
+            let entry = entry?;
+            if entry.file_type()?.is_dir() {
+                if let Ok(name) = entry.file_name().into_string() {
+                    names.push(name);
+                }
+            }
+        }
+        names.sort();
+        Ok(names)
+    }
+
     /// Enumerates at most `limit` directory entries, including non-files in
     /// the budget. The boolean means the directory scan is incomplete.
     pub fn file_names_bounded(&self, limit: usize) -> io::Result<(Vec<String>, bool)> {

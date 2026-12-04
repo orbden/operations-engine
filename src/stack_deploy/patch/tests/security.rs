@@ -139,6 +139,7 @@ exit 2
                 poll_interval: Duration::from_millis(20),
             },
             owner: None,
+            refresh_site_configs: None,
         };
         let request =
             Request::parse_security(&request_json(), id, Some(id), &[rule()], true).unwrap();

@@ -109,6 +109,7 @@ exit 2
                 poll_interval: Duration::from_millis(20),
             },
             owner: None,
+            refresh_site_configs: None,
         };
         let request = Request::parse(json, id, Some("key-1")).unwrap();
         execute(&ctx, &request, &CancellationToken::default())
