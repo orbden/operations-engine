@@ -2001,26 +2001,27 @@ fn a_failed_probe_after_a_php_ini_change_puts_the_old_state_back() {
 }
 
 #[test]
-fn moving_a_site_to_another_pool_carries_its_ini_files() {
+fn moving_a_site_to_another_pool_carries_its_own_files() {
     let fixture = Fixture::new(0);
     let from = RuntimeId::parse("fp1-php83").unwrap();
     let to = RuntimeId::parse("fp1-php84").unwrap();
     let domain = Domain::parse("example.test").unwrap();
     let dir = fixture.site_services_root.as_path();
     // Nothing to carry: nothing is created.
-    carry_site_ini_files(&fixture.ctx(), &from, &to, &domain).unwrap();
+    carry_site_files(&fixture.ctx(), &from, &to, &domain).unwrap();
     assert!(!dir.join("fp1-php84").exists());
 
     fs::create_dir_all(dir.join("fp1-php83/example.test")).unwrap();
     for (name, text) in [
         (APP_INI_FILE, "a = 1\n"),
         (SITE_INI_FILE, "memory_limit = 2G\n"),
+        (STATIC_CACHE_FILE, "header @static X y\n"),
         ("open-basedir.ini", "open_basedir = /x\n"),
         ("run", "#!/bin/sh\n"),
     ] {
         fs::write(dir.join("fp1-php83/example.test").join(name), text).unwrap();
     }
-    carry_site_ini_files(&fixture.ctx(), &from, &to, &domain).unwrap();
+    carry_site_files(&fixture.ctx(), &from, &to, &domain).unwrap();
     let target = dir.join("fp1-php84/example.test");
     assert_eq!(
         fs::read_to_string(target.join(APP_INI_FILE)).unwrap(),
@@ -2029,6 +2030,10 @@ fn moving_a_site_to_another_pool_carries_its_ini_files() {
     assert_eq!(
         fs::read_to_string(target.join(SITE_INI_FILE)).unwrap(),
         "memory_limit = 2G\n"
+    );
+    assert_eq!(
+        fs::read_to_string(target.join(STATIC_CACHE_FILE)).unwrap(),
+        "header @static X y\n"
     );
     // Only the owner's settings travel: the rest is regenerated.
     assert!(!target.join("run").exists() && !target.join("open-basedir.ini").exists());
@@ -2125,4 +2130,204 @@ fn refresh_of_a_stopped_pool_only_writes_the_file() {
     assert_eq!(report.updated, ["a.test"]);
     assert!(fs::read_to_string(site).unwrap().contains(STATIC_CACHE));
     assert!(!fixture.calls().iter().any(|c| c.contains(" exec ")));
+}
+
+const ONE_DAY: &str = "header @static Cache-Control \"public, max-age=86400, must-revalidate\"";
+
+fn cache_req(duration: &str, id: &str) -> SetSiteStaticCacheRequest {
+    SetSiteStaticCacheRequest::parse("fp1-php83", "example.test", 9000, duration, id, None).unwrap()
+}
+
+fn cache_state(fixture: &Fixture) -> String {
+    read_site_static_cache(
+        &fixture.ctx(),
+        &ReadSiteStaticCacheRequest::parse("fp1-php83", "example.test").unwrap(),
+    )
+    .unwrap()
+    .duration
+}
+
+fn set_cache(fixture: &Fixture, duration: &str, id: u32) -> Result<SiteServiceResult, Error> {
+    set_site_static_cache(
+        &fixture.ctx(),
+        &cache_req(duration, &format!("123e4567-e89b-12d3-a456-{id:012}")),
+        &CancellationToken::default(),
+    )
+}
+
+fn site_file(fixture: &Fixture, name: &str) -> PathBuf {
+    fixture
+        .site_services_root
+        .as_path()
+        .join("fp1-php83/example.test")
+        .join(name)
+}
+
+#[test]
+fn static_cache_durations_are_a_closed_set() {
+    for (name, secs) in [
+        ("6h", Some(21_600)),
+        ("1d", Some(86_400)),
+        ("1w", Some(604_800)),
+        ("1m", Some(2_592_000)),
+        ("default", None),
+    ] {
+        let choice = StaticCacheDuration::parse(name).unwrap();
+        assert_eq!(choice.name(), name);
+        match secs {
+            Some(secs) => assert!(
+                choice
+                    .file_text()
+                    .unwrap()
+                    .contains(&format!("max-age={secs}, must-revalidate"))
+            ),
+            None => assert!(choice.file_text().is_none()),
+        }
+    }
+    for bad in [
+        "", "1h", "2d", "1y", "1M", "86400", "1d\n", " 1d", "unknown",
+    ] {
+        assert_eq!(
+            StaticCacheDuration::parse(bad).err(),
+            Some(RequestError::InvalidStaticCacheDuration),
+            "{bad:?}"
+        );
+    }
+}
+
+#[test]
+fn the_site_caddyfile_imports_the_choice_between_the_hour_and_the_year() {
+    let text = sample_caddyfile(9000);
+    let hour = text.find("max-age=3600").unwrap();
+    let import = text.find("    import static-cache*.caddy\n").unwrap();
+    let year = text.find("max-age=31536000").unwrap();
+    assert!(hour < import && import < year, "{text}");
+    assert_eq!(
+        STATIC_CACHE.replace("    import static-cache*.caddy\n", ""),
+        PRIOR_STATIC_CACHE
+    );
+}
+
+#[test]
+fn static_cache_is_set_read_back_kept_across_a_rewrite_and_taken_out() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let fixture = fixture_with_service();
+    assert_eq!(cache_state(&fixture), "default");
+
+    set_cache(&fixture, "1d", 1).unwrap();
+    assert_eq!(cache_state(&fixture), "1d");
+    let file = site_file(&fixture, STATIC_CACHE_FILE);
+    assert!(fs::read_to_string(&file).unwrap().contains(ONE_DAY));
+    assert_eq!(restart_count(&fixture), 1);
+    assert!(
+        fixture
+            .calls()
+            .iter()
+            .any(|c| c.contains(" frankenphp validate "))
+    );
+
+    // The same choice again restarts nothing.
+    set_cache(&fixture, "1d", 2).unwrap();
+    assert_eq!(restart_count(&fixture), 1);
+
+    // A rewrite of the whole service keeps the choice.
+    write_site_service(
+        &fixture.ctx(),
+        &write_req("123e4567-e89b-12d3-a456-000000000003", None),
+        &CancellationToken::default(),
+    )
+    .unwrap();
+    assert_eq!(cache_state(&fixture), "1d");
+
+    set_cache(&fixture, "default", 4).unwrap();
+    assert_eq!(cache_state(&fixture), "default");
+    assert!(!file.exists());
+}
+
+#[test]
+fn static_cache_adds_the_import_to_the_prior_block_and_keeps_other_edits() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let fixture = fixture_with_service();
+    let prior = format!(
+        "{}\n# kept\n",
+        sample_caddyfile(9000).replacen(STATIC_CACHE, PRIOR_STATIC_CACHE, 1)
+    );
+    let caddy = site_file(&fixture, "Caddyfile");
+    fs::write(&caddy, &prior).unwrap();
+    assert_eq!(cache_state(&fixture), "default");
+    // A file the Caddyfile does not read says nothing.
+    let file = site_file(&fixture, STATIC_CACHE_FILE);
+    fs::write(&file, StaticCacheDuration::OneWeek.file_text().unwrap()).unwrap();
+    assert_eq!(cache_state(&fixture), "unknown");
+
+    set_cache(&fixture, "1w", 1).unwrap();
+    assert_eq!(cache_state(&fixture), "1w");
+    assert_eq!(
+        fs::read_to_string(&caddy).unwrap(),
+        format!("{}\n# kept\n", sample_caddyfile(9000))
+    );
+}
+
+#[test]
+fn static_cache_that_is_not_the_engines_is_unknown_and_never_overwritten_blindly() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let fixture = fixture_with_service();
+    fs::write(
+        site_file(&fixture, STATIC_CACHE_FILE),
+        "header @static Cache-Control \"public, max-age=5\"\n",
+    )
+    .unwrap();
+    assert_eq!(cache_state(&fixture), "unknown");
+
+    for (id, text) in [
+        (1, "# my own rules\n".to_owned()),
+        (
+            2,
+            sample_caddyfile(9000).replacen(STATIC_CACHE, LEGACY_STATIC_CACHE, 1),
+        ),
+    ] {
+        fs::write(site_file(&fixture, "Caddyfile"), &text).unwrap();
+        assert_eq!(cache_state(&fixture), "unknown");
+        assert!(matches!(
+            set_cache(&fixture, "1d", id).unwrap_err(),
+            Error::ConfigMalformed(_)
+        ));
+        assert_eq!(
+            fs::read_to_string(site_file(&fixture, "Caddyfile")).unwrap(),
+            text
+        );
+    }
+
+    fs::remove_file(site_file(&fixture, "Caddyfile")).unwrap();
+    assert!(matches!(
+        read_site_static_cache(
+            &fixture.ctx(),
+            &ReadSiteStaticCacheRequest::parse("fp1-php83", "example.test").unwrap(),
+        )
+        .unwrap_err(),
+        Error::SiteConfigMissing
+    ));
+}
+
+#[test]
+fn static_cache_is_put_back_when_validation_or_the_probe_fails() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let fixture = fixture_with_service();
+    set_cache(&fixture, "6h", 1).unwrap();
+    let before = fs::read_to_string(site_file(&fixture, STATIC_CACHE_FILE)).unwrap();
+
+    fixture.fail_on(" frankenphp validate ");
+    assert!(set_cache(&fixture, "1m", 2).is_err());
+    assert_eq!(cache_state(&fixture), "6h");
+    assert!(!site_file(&fixture, "Caddyfile.tmp").exists());
+
+    fixture.fail_on("http_code");
+    assert!(matches!(
+        set_cache(&fixture, "1m", 3).unwrap_err(),
+        Error::SiteRolledBack
+    ));
+    assert_eq!(
+        fs::read_to_string(site_file(&fixture, STATIC_CACHE_FILE)).unwrap(),
+        before
+    );
 }

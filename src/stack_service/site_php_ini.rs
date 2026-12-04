@@ -314,21 +314,22 @@ pub fn read_site_php_ini(
 }
 
 /// The service-directory files a site keeps when it moves to another runtime
-/// pool: its own PHP settings and its application profile.
-pub const CARRIED_INI_FILES: [&str; 2] = [APP_INI_FILE, SITE_INI_FILE];
+/// pool: its own PHP settings, its application profile and its static cache
+/// lifetime.
+pub const CARRIED_SITE_FILES: [&str; 3] = [APP_INI_FILE, SITE_INI_FILE, STATIC_CACHE_FILE];
 
-/// Copies a site's [`CARRIED_INI_FILES`] from its service directory in pool
+/// Copies a site's [`CARRIED_SITE_FILES`] from its service directory in pool
 /// `from` into the one in pool `to`, creating the target directory, before
 /// the target's `run` script registers the service. A file that is not there
 /// is skipped; an existing one in the target is replaced atomically.
-pub fn carry_site_ini_files(
+pub fn carry_site_files(
     ctx: &Context<'_>,
     from: &RuntimeId,
     to: &RuntimeId,
     domain: &Domain,
 ) -> Result<(), Error> {
     let root = ManagedRoot::open(ctx.site_services_root).map_err(Error::Io)?;
-    for file in CARRIED_INI_FILES {
+    for file in CARRIED_SITE_FILES {
         if let Some(bytes) = read_optional(&root, &service_rel(from, domain, file))? {
             root.create_dir_all(&service_rel(to, domain, ""))
                 .map_err(Error::Io)?;

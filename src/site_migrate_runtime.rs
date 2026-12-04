@@ -235,7 +235,8 @@ pub trait Backend {
         from: &Identity,
     ) -> Result<Identity, StepError>;
     /// Copies the site's own PHP settings and application profile
-    /// (`site-php.ini`, `app-php.ini`) from the pool it leaves into the target
+    /// (`site-php.ini`, `app-php.ini`,
+    /// `static-cache.caddy`) from the pool it leaves into the target
     /// pool's service directory, before `write_service` registers the service,
     /// so the process starts on them. Nothing to carry is not an error.
     fn carry_site_settings(

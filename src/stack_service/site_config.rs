@@ -39,8 +39,26 @@ pub(super) fn service_rel(runtime_id: &RuntimeId, domain: &Domain, file: &str) -
 /// edited or uploaded again, including WordPress `?ver=`, Joomla's media
 /// version and Drupal's aggregates (named after the asset definitions, not
 /// the file contents), so it is cached for an hour and then revalidated.
-/// Order matters: the `@hashed` header overrides the `@static` one.
+/// Order matters: the imported file of the owner's longer lifetime (see
+/// `site_static_cache`; absent by default) overrides the hour, and the
+/// `@hashed` header overrides both.
 pub(crate) const STATIC_CACHE: &str = r#"    @static {
+        file
+        path *.css *.js *.png *.jpg *.jpeg *.gif *.webp *.avif *.svg *.woff *.woff2 *.ico
+    }
+    @hashed {
+        file
+        path_regexp /build/assets/[^/]+-[A-Za-z0-9_-]{8}\.(css|js|png|jpg|jpeg|gif|webp|avif|svg|woff|woff2|ico)$
+        not path_regexp -[a-z]{8}\.[a-z0-9]+$
+    }
+    header @static Cache-Control "public, max-age=3600, must-revalidate"
+    import static-cache*.caddy
+    header @hashed Cache-Control "public, max-age=31536000, immutable"
+    header @static Vary Accept-Encoding"#;
+
+/// [`STATIC_CACHE`] before it imported the owner's choice.
+/// `set_site_static_cache` replaces exactly this text.
+pub(crate) const PRIOR_STATIC_CACHE: &str = r#"    @static {
         file
         path *.css *.js *.png *.jpg *.jpeg *.gif *.webp *.avif *.svg *.woff *.woff2 *.ico
     }

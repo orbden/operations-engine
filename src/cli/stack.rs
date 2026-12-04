@@ -350,6 +350,34 @@ pub enum StackCommand {
         #[arg(long = "domain")]
         domain: String,
     },
+    /// Set how long browsers may keep a site's static files: `default` (one
+    /// hour, then revalidate), `6h`, `1d`, `1w` or `1m`. Hashed build assets
+    /// stay immutable for a year. Writes `static-cache.caddy`, validates,
+    /// restarts and probes the site process and restores the previous state
+    /// on failure. Under the shared stack lock.
+    SetSiteStaticCache {
+        #[arg(long = "runtime-id")]
+        runtime_id: String,
+        #[arg(long = "domain")]
+        domain: String,
+        #[arg(long = "port")]
+        port: u16,
+        /// `default`, `6h`, `1d`, `1w` or `1m`.
+        #[arg(long = "duration")]
+        duration: String,
+        #[arg(long = "request-id")]
+        request_id: String,
+        #[arg(long = "idempotency-key")]
+        idempotency_key: Option<String>,
+    },
+    /// Read a site's static cache lifetime; `unknown` when its files are not
+    /// the engine's. Read only.
+    ReadSiteStaticCache {
+        #[arg(long = "runtime-id")]
+        runtime_id: String,
+        #[arg(long = "domain")]
+        domain: String,
+    },
     /// Run one fixed probe (`applicationToken`, `opcacheStatus` or
     /// `opcacheReset`) against a site through its runtime pool: a short-lived
     /// PHP file in the site's webroot is fetched with `curl` and removed.
@@ -414,6 +442,8 @@ impl StackCommand {
             Self::SetSiteAppProfile { .. } => "stack.setSiteAppProfile",
             Self::SetSitePhpIni { .. } => "stack.setSitePhpIni",
             Self::ReadSitePhpIni { .. } => "stack.readSitePhpIni",
+            Self::SetSiteStaticCache { .. } => "stack.setSiteStaticCache",
+            Self::ReadSiteStaticCache { .. } => "stack.readSiteStaticCache",
             Self::RemoveSiteService { .. } => "stack.removeSiteService",
             Self::ProbeSite { .. } => "site.probe",
             Self::SetErrorPages { .. } => "site.setErrorPages",
