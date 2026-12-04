@@ -1737,9 +1737,12 @@ database and its role first. The response is that of `node.deployApp`.
 - A failure removes everything made under the new domain. The database and the
   role stay with the caller.
 - An interrupted clone leaves `node-app/<domain>/clone-pending.json`;
+  `node.recoverClones` (`ops-engine node recover-clones --request-id U`),
   `site.reconcile` (without a target) and the next clone of that domain unpause
-  the source and remove the half-made copy. Until then the source can still be
-  paused.
+  the source and remove the half-made copy. A running clone holds its lock and
+  is reported `busy`. Until then the source can still be paused. The result is
+  that of `site.reconcile` (`rolledBack`, `busy`, `needsAttention`; `destRoot`
+  is the domain).
 - Passwords and secret values are only in the request file and the client's
   environment, never in argv, the response, logs or the journal.
 

@@ -20,6 +20,7 @@ pub fn run(command: NodeCommand) -> Result<Response, ResponseBuildError> {
             idempotency_key,
         } => deploy_app(&request_file, &request_id, idempotency_key.as_deref()),
         NodeCommand::AppStatus { domain } => app_status(&domain),
+        NodeCommand::RecoverClones { request_id } => recover_clones_command(&request_id),
         NodeCommand::CloneApp {
             request_file,
             request_id,
@@ -373,6 +374,43 @@ fn clone_app(
             operation,
             ErrorCode::UnsupportedPlatform,
             "node.cloneApp requires a Unix host",
+        ))
+    }
+}
+
+fn recover_clones_command(request_id: &str) -> Result<Response, ResponseBuildError> {
+    let operation = site_clone::RECOVER;
+    #[cfg(unix)]
+    {
+        let fail = |code, message: &str| Ok(Response::failure(operation, code, message));
+        if crate::transaction::RequestId::parse(request_id).is_err() {
+            return fail(
+                ErrorCode::InvalidInput,
+                "request-id is not a canonical UUID",
+            );
+        }
+        let Ok(config) = crate::config::EngineConfig::load_root_owned(std::path::Path::new(
+            "/etc/operations-engine/config.json",
+        )) else {
+            return fail(
+                ErrorCode::Internal,
+                crate::commands::CONFIG_UNAVAILABLE_MESSAGE,
+            );
+        };
+        let Ok(state) = crate::filesystem::ManagedRoot::open(&config.state_root) else {
+            return fail(ErrorCode::Internal, "engine state root is unavailable");
+        };
+        let mut result = crate::site_reconcile::ReconcileResult::default();
+        recover_clones(&config, &state, request_id, &mut result);
+        Response::success(operation, result)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = request_id;
+        Ok(Response::failure(
+            operation,
+            ErrorCode::UnsupportedPlatform,
+            "node.recoverClones requires a Unix host",
         ))
     }
 }

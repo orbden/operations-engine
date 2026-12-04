@@ -164,6 +164,7 @@ fn capabilities_describe_only_implemented_operations() {
             "node.restartApp",
             "node.removeApp",
             "node.cloneApp",
+            "node.recoverClones",
             "drupal.automatedCron",
             "drupal.cacheRebuild",
             "drupal.cronRun",

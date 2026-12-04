@@ -18,8 +18,8 @@
 //! A failed or interrupted clone leaves the database to the caller.
 //!
 //! Interrupted: `node-app/<domain>/clone-pending.json` names the paused
-//! containers and the target; `site.reconcile` (and the next clone to the same
-//! domain) unpauses and removes what was made.
+//! containers and the target; `node.recoverClones`, `site.reconcile` and the
+//! next clone to the same domain unpause and remove what was made.
 
 use super::*;
 use crate::{
@@ -28,6 +28,7 @@ use crate::{
 };
 
 pub const CLONE: &str = "node.cloneApp";
+pub const RECOVER: &str = "node.recoverClones";
 
 const PENDING: &str = "clone-pending.json";
 const COPY_MAX_ENTRIES: usize = 1_000_000;
