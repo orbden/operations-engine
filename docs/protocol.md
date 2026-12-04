@@ -317,7 +317,8 @@ Validation is closed and server-side, and a rejected value is never echoed:
 
 - `action` is `namespace.name[.name[.name]]` with a namespace from a closed set
   (`agent auth backup cms compose cron db docker drupal engine file ingress
-  joomla panel runtime site stack system tool wordpress`) and camelCase
+  joomla laravel moodle nextcloud node panel runtime site stack system tool
+  wordpress`) and camelCase
   segments, at most 64 characters (`cms.adminLogin`, `wordpress.updateCore`).
 - `result` is `ok`, `failed`, `denied` or `cancelled`; `errorCode` is
   `UPPER_SNAKE_CASE` (at most 48).

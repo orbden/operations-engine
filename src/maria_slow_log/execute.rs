@@ -111,7 +111,9 @@ pub fn execute(
     let status = run_mariadb(
         ctx,
         req,
-        "SELECT CONCAT(@@GLOBAL.slow_query_log, '\\t', @@GLOBAL.slow_query_log_file);",
+        // Two columns: the client separates them with a real tab, while a tab
+        // inside one value is printed as the characters `\t`.
+        "SELECT @@GLOBAL.slow_query_log, @@GLOBAL.slow_query_log_file;",
         cancel,
     )
     .map_err(|error| fail(&scope, &state_path, &audit_path, state.clone(), error))?;
@@ -345,6 +347,7 @@ mod tests {
         assert!(calls.contains("exec mariadb-11 truncate -s 0 /var/lib/mysql/slow.log"));
         assert!(calls.contains("SET GLOBAL slow_query_log = OFF;"));
         assert!(calls.contains("SET GLOBAL slow_query_log = ON;"));
+        assert!(!calls.contains("CONCAT"));
         assert!(!calls.contains("sh -c"));
     }
 }
