@@ -111,14 +111,15 @@ pub fn execute(
     let status = run_mariadb(
         ctx,
         req,
-        // Two columns: the client separates them with a real tab, while a tab
+        // Separate columns: the client puts a real tab between them, while a tab
         // inside one value is printed as the characters `\t`.
-        "SELECT @@GLOBAL.slow_query_log, @@GLOBAL.slow_query_log_file;",
+        "SELECT @@GLOBAL.slow_query_log, @@GLOBAL.slow_query_log_file, @@GLOBAL.datadir;",
         cancel,
     )
     .map_err(|error| fail(&scope, &state_path, &audit_path, state.clone(), error))?;
     let (enabled, log_path) = parse_status(&status)
         .map_err(|error| fail(&scope, &state_path, &audit_path, state.clone(), error))?;
+    let log_path = log_path.as_str();
     run_mariadb(ctx, req, "SET GLOBAL slow_query_log = OFF;", cancel)
         .map_err(|error| fail(&scope, &state_path, &audit_path, state.clone(), error))?;
 
@@ -219,18 +220,28 @@ where
     Ok(output)
 }
 
-fn parse_status(value: &str) -> Result<(bool, &str), Error> {
-    let (enabled, path) = value.trim().split_once('\t').ok_or(Error::InvalidStatus)?;
+/// MariaDB's default log file is a bare name (`<host>-slow.log`) inside the
+/// data directory; any other relative path is refused.
+fn parse_status(value: &str) -> Result<(bool, String), Error> {
+    let mut parts = value.trim().split('\t');
+    let (Some(enabled), Some(path), Some(datadir), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return Err(Error::InvalidStatus);
+    };
     let enabled = match enabled {
         "0" | "OFF" => false,
         "1" | "ON" => true,
         _ => return Err(Error::InvalidStatus),
     };
-    if path.is_empty()
-        || path.len() > 4096
-        || !path.starts_with('/')
-        || path.bytes().any(|b| b == 0 || b == b'\n' || b == b'\r')
-    {
+    let path = if path.starts_with('/') {
+        path.to_owned()
+    } else if matches!(path, "" | "." | "..") || path.contains('/') || !datadir.starts_with('/') {
+        return Err(Error::InvalidLogPath);
+    } else {
+        format!("{}/{path}", datadir.trim_end_matches('/'))
+    };
+    if path.len() > 4096 || path.bytes().any(|b| b == 0 || b == b'\n' || b == b'\r') {
         return Err(Error::InvalidLogPath);
     }
     Ok((enabled, path))
@@ -298,13 +309,25 @@ mod tests {
     use std::{fs, os::unix::fs::PermissionsExt};
 
     #[test]
-    fn status_parser_accepts_only_absolute_single_line_paths() {
-        assert_eq!(
-            parse_status("1\t/var/lib/mysql/slow.log\n").unwrap(),
-            (true, "/var/lib/mysql/slow.log")
-        );
-        assert!(parse_status("1\trelative.log").is_err());
-        assert!(parse_status("2\t/var/lib/mysql/slow.log").is_err());
+    fn status_parser_resolves_a_bare_name_and_refuses_other_relative_paths() {
+        for (path, expected) in [
+            ("/var/log/slow.log", "/var/log/slow.log"),
+            ("db-slow.log", "/var/lib/mysql/db-slow.log"),
+        ] {
+            let reply = format!("1\t{path}\t/var/lib/mysql/\n");
+            assert_eq!(parse_status(&reply).unwrap(), (true, expected.to_owned()));
+        }
+        for bad in [
+            "1\t\t/var/lib/mysql/",
+            "1\t..\t/var/lib/mysql/",
+            "1\t../slow.log\t/var/lib/mysql/",
+            "1\tlogs/slow.log\t/var/lib/mysql/",
+            "1\tslow.log\tdata/",
+            "1\t/var/lib/mysql/slow.log",
+            "2\t/var/lib/mysql/slow.log\t/var/lib/mysql/",
+        ] {
+            assert!(parse_status(bad).is_err(), "{bad:?}");
+        }
     }
 
     #[test]
@@ -317,7 +340,7 @@ mod tests {
         fs::write(
             &docker,
             format!(
-                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\ncase \"$*\" in *SELECT*) printf '1\\t/var/lib/mysql/slow.log\\n';; esac\n",
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\ncase \"$*\" in *SELECT*) printf '1\\tslow.log\\t/var/lib/mysql/\\n';; esac\n",
                 calls.display()
             ),
         )
