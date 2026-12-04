@@ -268,7 +268,7 @@ fn valid_username(name: &str) -> bool {
     crate::util::charset_ok(name, 32, allowed, allowed)
 }
 
-/// A bcrypt hash as `caddy hash-password` prints it.
+/// A bcrypt hash as `frankenphp hash-password` prints it.
 fn valid_bcrypt(hash: &str) -> bool {
     let bytes = hash.as_bytes();
     bytes.len() == 60

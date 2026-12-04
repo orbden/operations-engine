@@ -119,7 +119,7 @@ impl ActivateConfigError {
             // timed out, because that is exactly the case where the
             // restore's guarantee stops being one. `process::run` kills
             // the local `docker` client on timeout; it does not kill the
-            // `caddy reload` that client already started inside the
+            // `frankenphp reload` that client already started inside the
             // container. So a timed-out reload may still land — and if it
             // lands after the restore reload, the live server ends up on
             // the *new* config while the file on disk is the old one.
@@ -965,7 +965,7 @@ mod tests {
     /// "the previous configuration was restored and is live" - is only
     /// made when this engine actually saw the failing reload finish. On a
     /// timeout it did not: `process::run` kills the local `docker` client,
-    /// not the `caddy reload` already running in the container, so that
+    /// not the `frankenphp reload` already running in the container, so that
     /// reload can still land *after* the restore reload and leave the
     /// server on the new config. The message must say so rather than
     /// assert a guarantee nothing verified.
@@ -1006,7 +1006,7 @@ mod tests {
 
     fn diagnostics(timed_out: bool) -> crate::process::SubprocessDiagnostics {
         crate::process::SubprocessDiagnostics {
-            program: "caddy validate".to_owned(),
+            program: "frankenphp validate".to_owned(),
             exit_code: if timed_out { None } else { Some(1) },
             timed_out,
             cancelled: false,

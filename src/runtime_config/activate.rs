@@ -36,7 +36,7 @@ pub struct Activation {
     pub activated: bool,
 }
 
-/// One `caddy validate`/`caddy reload` attempt that did not succeed.
+/// One `frankenphp validate`/`frankenphp reload` attempt that did not succeed.
 /// `Rejected` carries `SubprocessDiagnostics` rather than the child's
 /// output — see `ingress::activate::ComposeFailure`'s doc comment; the same
 /// `docs/protocol.md` `details` allowlist applies here.
@@ -72,7 +72,7 @@ pub enum Error {
     /// The file's current contents do not satisfy the request's
     /// `HashGuard`. Nothing was written.
     HashGuardMismatch,
-    /// `caddy validate` rejected the new content, or could not be run. The
+    /// `frankenphp validate` rejected the new content, or could not be run. The
     /// live path was never touched.
     ValidateFailed(ComposeFailure),
     /// The reload after activation failed, and the previous state was fully
@@ -165,7 +165,7 @@ pub(crate) fn activate(
     // runtime-<id> container only ever bind-mounts its own
     // `runtime_root/<runtime_id>` at the fixed `RUNTIME_CONTAINER_CONFIG_DIR`
     // (see that constant's doc comment), dropping the `<runtime_id>`
-    // segment. So the path `caddy validate` is given is built from that
+    // segment. So the path `frankenphp validate` is given is built from that
     // fixed prefix and the fragment's own name — the same way
     // `orbden`'s `activate_caddyfile` call sites build
     // `exec_container_dest` alongside (not from) `exec_host_dest`
@@ -270,11 +270,11 @@ fn discard(root: &ManagedRoot, path: &SiteRelativePath) {
 
 fn validate(compose: &compose::Access, service: &str, staged: &str) -> Result<(), ComposeFailure> {
     check(
-        "caddy validate",
+        "frankenphp validate",
         compose.exec(
             service,
             &[
-                "caddy",
+                "frankenphp",
                 "validate",
                 "--config",
                 staged,
@@ -287,11 +287,11 @@ fn validate(compose: &compose::Access, service: &str, staged: &str) -> Result<()
 
 fn reload(compose: &compose::Access, service: &str) -> Result<(), ComposeFailure> {
     check(
-        "caddy reload",
+        "frankenphp reload",
         compose.exec(
             service,
             &[
-                "caddy",
+                "frankenphp",
                 "reload",
                 "--config",
                 LIVE_CONFIG_PATH,
@@ -447,7 +447,7 @@ mod tests {
         let call = docker.calls("validate").remove(0);
         assert!(
             call.contains(&format!(
-                "exec -T runtime-{RUNTIME_ID} caddy validate --config \
+                "exec -T runtime-{RUNTIME_ID} frankenphp validate --config \
                  {RUNTIME_CONTAINER_CONFIG_DIR}/{DOMAIN}.caddyfile.tmp --adapter caddyfile"
             )),
             "unexpected validate argv: {call}"
@@ -460,7 +460,7 @@ mod tests {
         );
         assert!(
             docker.calls("reload")[0].contains(&format!(
-                "exec -T runtime-{RUNTIME_ID} caddy reload --config /etc/caddy/Caddyfile \
+                "exec -T runtime-{RUNTIME_ID} frankenphp reload --config /etc/caddy/Caddyfile \
                  --adapter caddyfile"
             )),
             "unexpected reload argv"

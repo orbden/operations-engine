@@ -48,7 +48,7 @@ Two things this engine has never done before, both scoped narrowly:
    content root. `EngineConfig` gets a new `ingress_root: TrustedRoot`
    field.
 2. **Talking to Docker Compose.** Validating and reloading a config means
-   running `docker compose exec -T <service> caddy validate|reload ...`
+   running `docker compose exec -T <service> frankenphp validate|reload ...`
    inside the always-fixed shared "wcp" stack
    (`orbden/src-tauri/src/commands/mod.rs:39-40`:
    `STACK_COMPOSE_PROJECT = "wcp"`, `STACK_REMOTE_BASE = "~/compose/wp-stack"`
@@ -121,7 +121,7 @@ New module `src/compose.rs`:
   ".env", "-f", "stack/docker-compose.yml", "exec", "-T", service, ...args]`
   and runs it through `process::run` with `cwd` set to the resolved compose
   base dir. Bounded timeout (30s default, matching `process.rs`'s existing
-  default — a `caddy validate`/`reload` call has no reason to need longer;
+  default — a `frankenphp validate`/`reload` call has no reason to need longer;
   if you find one, say so in your report rather than silently picking a
   bigger number).
 - Unit tests using a fake `docker` executable (a small script fixture,
@@ -153,7 +153,7 @@ using `compose::exec` from Task 2 instead of shell strings):
    a remote shell one-liner).
 3. Write `content` to `host_dest.tmp` via the existing atomic-write
    primitive (`ManagedRoot`/`write_atomic` — reuse, don't reimplement).
-4. `compose::exec(INGRESS_SERVICE, ["caddy", "validate", "--config",
+4. `compose::exec(INGRESS_SERVICE, ["frankenphp", "validate", "--config",
    <container path for the tmp file>, "--adapter", "caddyfile"], ...)`.
    Container-side path: same convention `activate_caddyfile` uses
    (`container_dest` mirrors `host_dest`'s relative position under the
@@ -167,7 +167,7 @@ using `compose::exec` from Task 2 instead of shell strings):
    helper this engine already has, or add one matching
    `orbden`'s `random_hex_suffix` in spirit). Rename `.tmp`
    over `host_dest`.
-6. `compose::exec(INGRESS_SERVICE, ["caddy", "reload", "--config",
+6. `compose::exec(INGRESS_SERVICE, ["frankenphp", "reload", "--config",
    "/etc/caddy/Caddyfile", "--adapter", "caddyfile"], ...)`. On failure:
    restore from the `.rollback-*` backup (or remove `host_dest` if there
    was no prior file), reload again, and if *that* reload also fails,
@@ -263,7 +263,7 @@ validates and reloads a config this engine wrote.
   every call site routes through, rather than repeating Task 6's
   enrolled/not-enrolled branch 27 more times — worth designing properly
   rather than copy-pasting).
-- `enable_basic_auth` (needs the bcrypt-hash-via-`caddy hash-password`
+- `enable_basic_auth` (needs the bcrypt-hash-via-`frankenphp hash-password`
   step too — its own small piece of Docker-exec design, deliberately not
   bundled into this pilot to keep Task 6 to one clean function).
 - Any change to `reconciliation.rs`'s remediation paths, even though some

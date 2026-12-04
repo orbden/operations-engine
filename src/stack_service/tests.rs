@@ -393,7 +393,7 @@ fn activate_validates_swaps_restarts_and_probes_in_order() {
     assert_eq!(
         calls[0],
         format!(
-            "{prefix} exec -T runtime-fp1-php83 caddy validate --config \
+            "{prefix} exec -T runtime-fp1-php83 frankenphp validate --config \
              /etc/wcp/site-services/example.test/Caddyfile.tmp --adapter caddyfile"
         )
     );
@@ -477,7 +477,7 @@ fn an_invalid_new_config_removes_the_staging_file_and_fails() {
     let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let fixture = Fixture::new(0);
     fixture.seed_dir("fp1-php83", "example.test");
-    fixture.fail_on("caddy validate");
+    fixture.fail_on("frankenphp validate");
 
     let error = activate_site_config(
         &fixture.ctx(),
@@ -997,7 +997,7 @@ fn reload_runs_the_fixed_caddy_reload_in_the_stack_directory_once() {
     assert_eq!(
         fixture.calls(),
         vec![format!(
-            "{} exec -T runtime-fp1-php83 caddy reload --config /etc/caddy/Caddyfile \
+            "{} exec -T runtime-fp1-php83 frankenphp reload --config /etc/caddy/Caddyfile \
              --adapter caddyfile",
             compose_prefix(&fixture)
         )]

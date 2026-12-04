@@ -54,7 +54,7 @@ const UPDATED: &str = "example.com {\n}\n";
 /// technique `compose::write_fake_docker`/`ingress::fake_docker::FakeDocker`
 /// use internally — reimplemented here because both are `pub(crate)` and
 /// therefore invisible to a real integration-test crate. It records every
-/// `caddy validate`/`caddy reload` invocation and can be told to fail
+/// `frankenphp validate`/`frankenphp reload` invocation and can be told to fail
 /// either one, a fixed number of times or forever.
 struct FakeDocker {
     dir: tempfile::TempDir,

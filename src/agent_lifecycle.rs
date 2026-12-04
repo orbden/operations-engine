@@ -655,7 +655,7 @@ mod tests {
             "docker",
             "frankenphp",
             "Caddyfile.d",
-            "caddy reload",
+            "frankenphp reload",
             ".caddyfile",
         ] {
             assert!(

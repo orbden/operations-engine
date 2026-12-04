@@ -11,7 +11,7 @@
 //!
 //! The file is validated the way `ingress.activateConfig` validates a route:
 //! the staged copy is imported by a throw-away site block next to the routes,
-//! so `caddy validate` parses the real directives in a real site context. The
+//! so `frankenphp validate` parses the real directives in a real site context. The
 //! live file is replaced by renames, with the previous list kept as
 //! `bans.caddy.rollback-<request id>` until the reload accepted the new one.
 //! Neither the staged nor the rollback file matches the `*.caddy` import glob.
