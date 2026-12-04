@@ -16,6 +16,14 @@ pub enum SystemCommand {
         idempotency_key: Option<String>,
     },
 
+    /// Install whichever base distribution packages the host lacks.
+    InstallBasePackages {
+        #[arg(long = "request-id")]
+        request_id: String,
+        #[arg(long = "idempotency-key")]
+        idempotency_key: Option<String>,
+    },
+
     /// Install the `unattended-upgrades` apt package under one lock/
     /// idempotency/transaction/audit-backed request.
     InstallAutoupdates {
@@ -272,6 +280,7 @@ impl SystemCommand {
         match self {
             Self::ActivateAutoupdatesConfig { .. } => "system.activateAutoupdatesConfig",
             Self::InstallAutoupdates { .. } => "system.installAutoupdates",
+            Self::InstallBasePackages { .. } => "system.installBasePackages",
             Self::InstallDocker { .. } => "system.installDocker",
             Self::GrantDockerAccess { .. } => "system.grantDockerAccess",
             Self::StartDocker { .. } => "system.startDocker",

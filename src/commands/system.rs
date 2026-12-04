@@ -4,8 +4,8 @@ use crate::{
     error::ErrorCode,
     process::CancellationToken,
     protocol::{Response, ResponseBuildError},
-    system_autoupdates, system_autoupdates_install, system_start_docker, system_updates_apply,
-    system_updates_check,
+    system_autoupdates, system_autoupdates_install, system_base_packages, system_start_docker,
+    system_updates_apply, system_updates_check,
 };
 
 const CONFIG_PATH: &str = "/etc/operations-engine/config.json";
@@ -17,6 +17,10 @@ pub fn run(command: SystemCommand) -> Result<Response, ResponseBuildError> {
             request_id,
             idempotency_key,
         } => activate_autoupdates_config(&request_file, &request_id, idempotency_key.as_deref()),
+        SystemCommand::InstallBasePackages {
+            request_id,
+            idempotency_key,
+        } => install_base_packages(&request_id, idempotency_key.as_deref()),
         SystemCommand::InstallAutoupdates {
             request_id,
             idempotency_key,
@@ -1352,6 +1356,73 @@ fn activate_autoupdates_config(
             system_autoupdates::OPERATION,
             ErrorCode::UnsupportedPlatform,
             "system.activateAutoupdatesConfig requires a Unix host",
+        ))
+    }
+}
+
+fn install_base_packages(
+    request_id: &str,
+    key: Option<&str>,
+) -> Result<Response, ResponseBuildError> {
+    #[cfg(unix)]
+    {
+        use crate::{config::EngineConfig, filesystem::ManagedRoot};
+        let config = match EngineConfig::load_root_owned(std::path::Path::new(CONFIG_PATH)) {
+            Ok(v) => v,
+            Err(_) => {
+                return Ok(Response::failure(
+                    system_base_packages::OPERATION,
+                    ErrorCode::Internal,
+                    crate::commands::CONFIG_UNAVAILABLE_MESSAGE,
+                ));
+            }
+        };
+        let request = match system_base_packages::Request::parse(request_id, key) {
+            Ok(v) => v,
+            Err(_) => {
+                return Ok(Response::failure(
+                    system_base_packages::OPERATION,
+                    ErrorCode::InvalidInput,
+                    "request-id or idempotency-key is invalid",
+                ));
+            }
+        };
+        let state = match ManagedRoot::open(&config.state_root) {
+            Ok(v) => v,
+            Err(_) => {
+                return Ok(Response::failure(
+                    system_base_packages::OPERATION,
+                    ErrorCode::Internal,
+                    "engine state root is unavailable",
+                ));
+            }
+        };
+        let ctx = system_base_packages::Context {
+            engine_state: &state,
+            apt_get_program: "apt-get",
+            dpkg_query_program: "dpkg-query",
+        };
+        match system_base_packages::execute(&ctx, &request, &CancellationToken::default()) {
+            Ok(v) | Err(system_base_packages::Error::PostCommit { result: v }) => {
+                Response::success(system_base_packages::OPERATION, v)
+            }
+            Err(e) => {
+                let (code, message) = e.protocol();
+                Ok(Response::failure(
+                    system_base_packages::OPERATION,
+                    code,
+                    &message,
+                ))
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (request_id, key);
+        Ok(Response::failure(
+            system_base_packages::OPERATION,
+            ErrorCode::UnsupportedPlatform,
+            "system.installBasePackages requires a Unix host",
         ))
     }
 }
