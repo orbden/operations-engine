@@ -35,7 +35,7 @@ pub const COMPOSE_BASE_DIR: &str = "~/compose/wp-stack";
 /// resolved home directory by `compose_base_dir`.
 const COMPOSE_BASE_DIR_SUFFIX: &str = "compose/wp-stack";
 
-/// A `caddy validate`/`reload` call run through this primitive has no
+/// A `frankenphp validate`/`reload` call run through this primitive has no
 /// reason to need longer than `process.rs`'s own existing default timeout
 /// — both are local, in-container operations against a config file already
 /// on disk. If a future caller finds a real Compose operation that needs
@@ -196,7 +196,7 @@ pub fn exec(service: &str, args: &[&str], cwd: Option<&Path>) -> Result<ProcessO
 /// checkout other than the resolved default, and `docker_path` replaces
 /// `PATH` for the spawned child only (never this process's own
 /// environment, so it is safe under parallel test execution). Tests use
-/// them to drive `caddy validate`/`caddy reload` outcomes through a fake
+/// them to drive `frankenphp validate`/`frankenphp reload` outcomes through a fake
 /// `docker` fixture without a real Compose stack; nothing in production
 /// should set either.
 #[derive(Clone, Debug, Default)]
@@ -303,7 +303,7 @@ fn exec_inner(
 /// real target binary.
 ///
 /// `pub(crate)` rather than private to this module's tests because
-/// `ingress::activate`'s tests drive `caddy validate`/`caddy reload`
+/// `ingress::activate`'s tests drive `frankenphp validate`/`frankenphp reload`
 /// outcomes through exactly this fixture.
 #[cfg(all(test, unix))]
 pub(crate) fn write_fake_docker(directory: &std::path::Path, script: &str) {
@@ -341,7 +341,7 @@ mod tests {
 
         let output = exec_inner(
             "caddy",
-            &["caddy", "validate"],
+            &["frankenphp", "validate"],
             Some(cwd.path()),
             Some(fake_dir.path().as_os_str()),
         )
@@ -355,7 +355,7 @@ mod tests {
         assert_eq!(
             stdout.trim(),
             format!(
-                "compose -p {COMPOSE_PROJECT} --env-file .env -f stack/docker-compose.yml exec -T caddy caddy validate"
+                "compose -p {COMPOSE_PROJECT} --env-file .env -f stack/docker-compose.yml exec -T caddy frankenphp validate"
             )
         );
     }
@@ -384,7 +384,7 @@ mod tests {
 
         let output = exec_inner(
             "caddy",
-            &["caddy", "reload"],
+            &["frankenphp", "reload"],
             Some(cwd.path()),
             Some(fake_dir.path().as_os_str()),
         )

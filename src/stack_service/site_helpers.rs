@@ -78,18 +78,6 @@ pub(super) fn validate_site_config(
     container_dir: &str,
     cancel: &CancellationToken,
 ) -> Result<(), Error> {
-    validate_site_config_with(ctx, "caddy", runtime_id, container_dir, cancel)
-}
-
-/// `validate_site_config` through a named binary: the published runtime
-/// images carry `frankenphp` and no `caddy`.
-pub(super) fn validate_site_config_with(
-    ctx: &Context<'_>,
-    binary: &str,
-    runtime_id: &RuntimeId,
-    container_dir: &str,
-    cancel: &CancellationToken,
-) -> Result<(), Error> {
     let service = runtime_service(runtime_id);
     let config = format!("{container_dir}/Caddyfile.tmp");
     compose(
@@ -99,7 +87,7 @@ pub(super) fn validate_site_config_with(
             "exec",
             "-T",
             &service,
-            binary,
+            "frankenphp",
             "validate",
             "--config",
             &config,

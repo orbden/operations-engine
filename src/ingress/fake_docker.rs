@@ -1,5 +1,5 @@
 //! The fake `docker` fixture the `ingress` unit tests drive
-//! `caddy validate`/`caddy reload` outcomes with. Shared between
+//! `frankenphp validate`/`frankenphp reload` outcomes with. Shared between
 //! `activate`'s tests (which exercise the sequence itself) and
 //! `execute`'s (which exercise the mutation wiring around it), so both
 //! reach the container steps through the same real `process::run` path
@@ -11,7 +11,7 @@ use crate::compose;
 
 /// A fake `docker` (written through `compose::write_fake_docker`, the
 /// same fixture Task 2's own tests use) that records every
-/// `caddy validate`/`caddy reload` it is asked for and can be told to
+/// `frankenphp validate`/`frankenphp reload` it is asked for and can be told to
 /// fail either of them — the first N times, or always. That is enough
 /// to drive every branch of the activation sequence deterministically
 /// without a Compose stack, a container, or a real Caddy.

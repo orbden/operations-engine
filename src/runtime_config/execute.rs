@@ -908,7 +908,7 @@ mod tests {
 
     fn diagnostics(timed_out: bool) -> crate::process::SubprocessDiagnostics {
         crate::process::SubprocessDiagnostics {
-            program: "caddy validate".to_owned(),
+            program: "frankenphp validate".to_owned(),
             exit_code: if timed_out { None } else { Some(1) },
             timed_out,
             cancelled: false,

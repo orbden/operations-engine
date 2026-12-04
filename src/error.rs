@@ -26,7 +26,7 @@ pub enum ErrorCode {
     /// the config it sent.
     ConfigHashMismatch,
     /// The submitted configuration was rejected by the service that has to
-    /// run it (`caddy validate`), before anything reached the live path.
+    /// run it (`frankenphp validate`), before anything reached the live path.
     /// The live configuration is untouched.
     ConfigValidationFailed,
     /// A live reload failed — typically a conflict with some other

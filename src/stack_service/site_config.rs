@@ -9,7 +9,7 @@ use super::*;
 // this module's shared `stacks/wcp` lock, `stack-service` scope, `compose`
 // exec and the `Context` the pool operations already run under. File writes
 // go through `site_services_root` (a `ManagedRoot`), the container-side
-// `s6-svc`/`s6-svscanctl`/`caddy validate`/`curl` go through `compose`.
+// `s6-svc`/`s6-svscanctl`/`frankenphp validate`/`curl` go through `compose`.
 
 /// A site's own directory inside its pool (`SITE_SERVICES_CONTAINER_ROOT/
 /// <domain>`): the `--config` base its `run` script and `s6-svc` targets

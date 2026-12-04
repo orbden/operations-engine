@@ -45,7 +45,7 @@ mod tests {
         }
         let image = std::env::var("WCP_STATIC_TEST_IMAGE").expect("set WCP_STATIC_TEST_IMAGE");
         let executable =
-            std::env::var("WCP_STATIC_TEST_EXECUTABLE").unwrap_or_else(|_| "caddy".into());
+            std::env::var("WCP_STATIC_TEST_EXECUTABLE").unwrap_or_else(|_| "frankenphp".into());
         for spa in [false, true] {
             let temp = tempfile::tempdir().unwrap();
             let public = temp.path().join("public/example.test/releases/one");
