@@ -199,6 +199,7 @@ fn capabilities_describe_only_implemented_operations() {
             "system.activateAutoupdatesConfig",
             "system.installAutoupdates",
             "system.installDocker",
+            "system.grantDockerAccess",
             "system.startDocker",
             "system.signalProcess",
             "system.removeAuthorizedKey",

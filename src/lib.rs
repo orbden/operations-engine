@@ -139,6 +139,8 @@ pub mod static_artifact;
 pub mod system_autoupdates;
 pub mod system_autoupdates_install;
 #[cfg(unix)]
+pub mod system_docker_access;
+#[cfg(unix)]
 pub mod system_install_docker;
 #[cfg(unix)]
 pub mod system_service;
