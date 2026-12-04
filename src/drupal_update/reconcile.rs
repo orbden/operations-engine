@@ -120,7 +120,7 @@ fn transaction_in_progress(scope: &ManagedRoot, id: RequestId) -> bool {
 
 /// Finishes the records of requests that died, so they stop showing as
 /// running and a retry with their key gets a plain answer.
-fn close_interrupted(scope: &ManagedRoot, current: RequestId, leave: Option<RequestId>) {
+pub(super) fn close_interrupted(scope: &ManagedRoot, current: RequestId, leave: Option<RequestId>) {
     let Ok(dir) = scope.open_managed_dir(&SiteRelativePath::parse("transactions").unwrap()) else {
         return;
     };

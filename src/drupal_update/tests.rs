@@ -445,6 +445,16 @@ fn the_next_request_rolls_back_an_update_that_died_half_way() {
 }
 
 #[test]
+fn restoring_the_bundle_of_a_dead_run_closes_its_record() {
+    let fx = fixture(LOCK, JSON, false);
+    answering_docker(&fx);
+    bundle_of_now(&fx, OLDER_ID, &[Step::Bundled, Step::ComposerDone], true);
+    let asked = format!(r#","recoveryId":"{OLDER_ID}""#);
+    run_request(&fx, "restore-update", &asked).unwrap();
+    assert_eq!(transaction_status(&fx, OLDER_ID), TransactionStatus::Failed);
+}
+
+#[test]
 fn a_finished_or_rolled_back_update_is_left_alone() {
     for last in [Step::Finished, Step::RolledBack] {
         let fx = fixture(LOCK, JSON, false);

@@ -934,7 +934,11 @@ mod reconcile {
 
     /// Finishes the records of requests that died, so they stop showing as
     /// running and a retry with their key gets a plain answer.
-    fn close_interrupted(scope: &ManagedRoot, current: RequestId, leave: Option<RequestId>) {
+    pub(super) fn close_interrupted(
+        scope: &ManagedRoot,
+        current: RequestId,
+        leave: Option<RequestId>,
+    ) {
         let Ok(dir) = scope.open_managed_dir(&SiteRelativePath::parse("transactions").unwrap())
         else {
             return;
@@ -1133,6 +1137,11 @@ pub fn execute(
         &audit_path,
         &AuditRecord::result(req.request_id, true, None),
     );
+    // `reconcile` leaves the bundle a restore asks for to the restore itself,
+    // so the record of the run that died is closed once the restore worked.
+    if req.recovery_id.is_some() {
+        reconcile::close_interrupted(&scope, req.request_id, None);
+    }
     drop(lock);
     Ok(result)
 }
