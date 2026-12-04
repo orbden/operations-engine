@@ -1915,6 +1915,22 @@ again while holding the lock. A recovered success includes `recovered: true`;
 its `activatedAtUnixSecs` is the time recovery verified the active release.
 Completed checkpoint files are pruned with their transaction records.
 
+## `stack.deploy` and existing site configs
+
+After the stack is up, and still under the stack lock, `stack.deploy` replaces
+the earlier static cache block (a year, `immutable`, for every static file) in
+each site's process `Caddyfile` with the current one. Only that exact text is
+replaced. A running pool's site is validated, restarted and probed, and gets its
+earlier file back if it does not answer; a stopped pool reads the new file when
+it starts. The result carries
+`siteConfigs: {"updated": [domain], "failed": [domain], "incomplete": bool}`.
+A failed site does not fail the deploy and is tried again by the next one;
+`incomplete` means some site directories could not be read.
+
+The current rules: `build/assets/<name>-<8 character hash>.<ext>` is
+`public, max-age=31536000, immutable`; every other static file is
+`public, max-age=3600, must-revalidate`.
+
 ## `stack.recoverDeploy`
 
 `stack recover-deploy --interrupted-request-id <uuid> --request-id <uuid>`
