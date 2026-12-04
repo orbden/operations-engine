@@ -1,6 +1,6 @@
 use std::io::Read;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::{
     filesystem::ManagedRoot,
@@ -506,6 +506,41 @@ pub struct IncompleteOperation {
     /// journal is missing, unreadable or empty.
     #[serde(flatten, skip_serializing_if = "Option::is_none")]
     pub progress: Option<crate::update_steps::Progress>,
+    /// For an interrupted Drupal or Joomla update with a complete bundle: what
+    /// a client needs to ask for the restore. Left out (unknown) otherwise.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub restore: Option<RestoreTarget>,
+}
+
+/// The project (and multisite site) a recovery bundle belongs to, as its
+/// manifest records them. The bundle id is the row's `requestId`.
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RestoreTarget {
+    pub project_root: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub site: Option<RestoreSite>,
+}
+
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+pub struct RestoreSite {
+    pub host: String,
+    pub directory: String,
+}
+
+fn restore_target(
+    backup_root: &ManagedRoot,
+    operation: &str,
+    request_id: RequestId,
+) -> Option<RestoreTarget> {
+    // Nextcloud keeps bundles too, but is not offered here.
+    let dir = crate::update_steps::journal_dir(operation)
+        .filter(|_| operation.starts_with("drupal.") || operation.starts_with("joomla."))?;
+    if !update_progress(backup_root, operation, request_id)?.bundle_complete {
+        return None;
+    }
+    let path = SiteRelativePath::parse(format!("{dir}/{request_id}/manifest.json")).ok()?;
+    serde_json::from_str(&backup_root.read_to_string(&path).ok()?).ok()
 }
 
 /// Operations whose interrupted runs `site.reconcile` rolls back.
@@ -639,6 +674,9 @@ pub fn incomplete(
                             },
                             progress: backup_root.and_then(|backups| {
                                 update_progress(backups, &record.operation, record.request_id)
+                            }),
+                            restore: backup_root.and_then(|backups| {
+                                restore_target(backups, &record.operation, record.request_id)
                             }),
                             operation: record.operation,
                             started_at_unix_secs: record.started_at_unix_secs,
@@ -807,6 +845,35 @@ mod tests {
         assert_eq!(update_progress(&backups, "joomla.updateCore", id), None);
         write_journal(&backups, "joomla-updates", r#"{"version":1,"steps":[]}"#);
         assert_eq!(update_progress(&backups, "joomla.updateCore", id), None);
+    }
+
+    #[test]
+    fn a_restore_target_needs_a_complete_bundle_and_a_readable_manifest() {
+        let directory = tempfile::tempdir().unwrap();
+        let backups = ManagedRoot::open(&TrustedRoot::parse(directory.path()).unwrap()).unwrap();
+        let id = RequestId::parse(REQUEST_ID).unwrap();
+        let target = |operation| restore_target(&backups, operation, id);
+        let manifest = directory
+            .path()
+            .join(format!("drupal-updates/{REQUEST_ID}/manifest.json"));
+        let bundled = r#"{"version":1,"steps":[{"step":"bundled","atUnixSecs":1}]}"#;
+        write_journal(&backups, "drupal-updates", bundled);
+        assert_eq!(target("drupal.updateCore"), None, "no manifest");
+        std::fs::write(
+            &manifest,
+            r#"{"version":1,"projectRoot":"/var/www/a.test","site":{"host":"b.test","directory":"b","database":"x"}}"#,
+        )
+        .unwrap();
+        let found = target("drupal.updateCore").unwrap();
+        assert_eq!(found.project_root, "/var/www/a.test");
+        assert_eq!(found.site.unwrap().host, "b.test");
+        // A restore has no bundle of its own; other operations have none.
+        assert_eq!(target("drupal.restoreUpdate"), None);
+        assert_eq!(target("site.deploy"), None);
+        std::fs::write(&manifest, "{ not json").unwrap();
+        assert_eq!(target("drupal.updateCore"), None);
+        write_journal(&backups, "drupal-updates", r#"{"version":1,"steps":[]}"#);
+        assert_eq!(target("drupal.updateCore"), None, "bundle not complete");
     }
 
     #[test]
