@@ -787,6 +787,17 @@ pub enum NodeCommand {
         #[arg(long = "idempotency-key")]
         idempotency_key: Option<String>,
     },
+    /// Make a second, independent Laravel Rust site from a deployed one: its
+    /// own project directory, release, storage, database content (into an
+    /// empty database of the caller's), container and route.
+    CloneApp {
+        #[arg(long = "request-file")]
+        request_file: PathBuf,
+        #[arg(long = "request-id")]
+        request_id: String,
+        #[arg(long = "idempotency-key")]
+        idempotency_key: Option<String>,
+    },
     /// Remove a domain's Node application: route, container, network and
     /// releases (its data directory only when the request says so).
     RemoveApp {
@@ -807,6 +818,7 @@ impl NodeCommand {
             Self::AppStatus { .. } => "node.appStatus",
             Self::RestartApp { .. } => "node.restartApp",
             Self::RemoveApp { .. } => "node.removeApp",
+            Self::CloneApp { .. } => "node.cloneApp",
         }
     }
 }

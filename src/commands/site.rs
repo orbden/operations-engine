@@ -1392,7 +1392,14 @@ fn reconcile(
                 .map(|b| b as &dyn crate::site_migrate_runtime::Backend),
         };
         match rec::reconcile(&context, &request) {
-            Ok(result) => Response::success(operation, result),
+            Ok(mut result) => {
+                // Interrupted clones keep their own records (`node.cloneApp`);
+                // a targeted recovery never touches them.
+                if idempotency_key.is_none() {
+                    crate::commands::node::recover_clones(&config, &state, request_id, &mut result);
+                }
+                Response::success(operation, result)
+            }
             Err(crate::site_archive::Error::PostCommit(value)) => {
                 Response::success(operation, value)
             }

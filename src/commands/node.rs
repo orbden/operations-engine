@@ -2,7 +2,8 @@ use crate::{
     cli::NodeCommand,
     commands::read_root_owned_content_file,
     error::ErrorCode,
-    node_app, node_build,
+    node_app::{self, site_clone},
+    node_build,
     protocol::{Response, ResponseBuildError},
 };
 
@@ -19,6 +20,11 @@ pub fn run(command: NodeCommand) -> Result<Response, ResponseBuildError> {
             idempotency_key,
         } => deploy_app(&request_file, &request_id, idempotency_key.as_deref()),
         NodeCommand::AppStatus { domain } => app_status(&domain),
+        NodeCommand::CloneApp {
+            request_file,
+            request_id,
+            idempotency_key,
+        } => clone_app(&request_file, &request_id, idempotency_key.as_deref()),
         NodeCommand::RestartApp {
             request_file,
             request_id,
@@ -312,6 +318,118 @@ fn deploy_app(
             ErrorCode::UnsupportedPlatform,
             "node.deployApp requires a Unix host",
         ))
+    }
+}
+
+fn clone_app(
+    path: &std::path::Path,
+    request_id: &str,
+    idempotency_key: Option<&str>,
+) -> Result<Response, ResponseBuildError> {
+    let operation = site_clone::CLONE;
+    #[cfg(unix)]
+    {
+        let fail = |message: &str| {
+            Ok(Response::failure(
+                operation,
+                ErrorCode::InvalidInput,
+                message,
+            ))
+        };
+        let Ok(json) = read_root_owned_content_file(path) else {
+            return fail("request-file must be a root-owned regular file");
+        };
+        let request = match site_clone::CloneRequest::parse(&json, request_id, idempotency_key) {
+            Ok(v) => v,
+            Err(error) => return fail(app_request_error(error)),
+        };
+        let content = std::cell::RefCell::new(None);
+        with_host(
+            operation,
+            true,
+            |config| {
+                let root = content_root_of(config, request.root())
+                    .filter(|root| request.source_root().starts_with(root.as_path()))
+                    .ok_or("the site directories are outside the configured content roots")?;
+                *content.borrow_mut() = Some(root.clone());
+                Ok(())
+            },
+            |context| {
+                let content = content.borrow();
+                let content = content.as_ref().expect("checked above");
+                site_clone::clone_app(
+                    context,
+                    content,
+                    &request,
+                    &crate::process::CancellationToken::default(),
+                )
+            },
+        )
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (path, request_id, idempotency_key);
+        Ok(Response::failure(
+            operation,
+            ErrorCode::UnsupportedPlatform,
+            "node.cloneApp requires a Unix host",
+        ))
+    }
+}
+
+#[cfg(unix)]
+fn content_root_of<'a>(
+    config: &'a crate::config::EngineConfig,
+    path: &std::path::Path,
+) -> Option<&'a crate::site::TrustedRoot> {
+    config
+        .content_roots
+        .iter()
+        .find(|root| path.starts_with(root.as_path()))
+}
+
+/// `site.reconcile`'s part for interrupted clones: unpause the source and
+/// remove what was made under the new domain.
+#[cfg(unix)]
+pub(crate) fn recover_clones(
+    config: &crate::config::EngineConfig,
+    state: &crate::filesystem::ManagedRoot,
+    request_id: &str,
+    result: &mut crate::site_reconcile::ReconcileResult,
+) {
+    use crate::site_reconcile::Entry;
+    for domain in site_clone::pending(state) {
+        let entry = |reason: &str| Entry {
+            operation: site_clone::CLONE.into(),
+            dest_root: domain.to_string(),
+            request_id: request_id.to_owned(),
+            reason: reason.to_owned(),
+            ..Entry::default()
+        };
+        let outcome = std::cell::RefCell::new(None);
+        let response = with_host(
+            site_clone::CLONE,
+            true,
+            |_| Ok(()),
+            |context| {
+                let holder = crate::transaction::RequestId::parse(request_id)
+                    .map_err(|_| node_app::Error::Project("request id"))?;
+                let recovered =
+                    site_clone::recover(context, &config.content_roots, &domain, holder)?;
+                *outcome.borrow_mut() = Some(recovered);
+                Ok(())
+            },
+        );
+        match outcome.into_inner() {
+            Some(site_clone::Recovered::RolledBack) => result.rolled_back.push(entry("")),
+            Some(site_clone::Recovered::Busy) => result.busy.push(entry("")),
+            None => {
+                drop(response);
+                result.needs_attention.push(entry(
+                    "the interrupted clone could not be undone; check that the source is not paused",
+                ));
+            }
+        }
     }
 }
 

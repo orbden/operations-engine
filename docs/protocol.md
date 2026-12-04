@@ -1709,6 +1709,40 @@ this operation's route (another route is left alone and `routeRemoved` is
 stays unless `deleteData` is `true`. Advertised as `node.deployApp`,
 `node.appStatus`, `node.restartApp` and `node.removeApp`.
 
+## `node.cloneApp`
+
+`ops-engine node clone-app --request-file F --request-id U [--idempotency-key K]`
+makes a second, independent Laravel Rust site from a deployed one. The two
+share no storage and no database.
+
+The request is a `node.deployApp` plan of the new domain (`domain`,
+`projectRoot`, `image`, `uid`, `gid`, `memoryMb`, `env`, `secretEnv`, `queue`,
+`schedule`, `backendNetwork`, `healthPath`; no `buildId`, `releaseId`,
+`adapter` or `migrate`) plus `sourceDomain`, `sourceRoot` and optionally
+`database` (`engine` `mariadb` or `postgres`, `container`, `rootPassword`,
+`source`, `target`, `user`, `password`). The caller creates the empty target
+database and its role first. The response is that of `node.deployApp`.
+
+- The source must run a Laravel Rust release. The new domain must be unused: no
+  route, container, kept release or data, and an absent or empty directory.
+- Copied: the release the source runs; the project directory without
+  `node_modules`, `target` (beside a `Cargo.toml`) and `.env` files other than
+  `.env.example`; `storage/`; the database content. A symbolic link that leaves
+  its tree is refused.
+- Consistency: the source's application, worker and scheduler are paused while
+  the database is dumped and `storage/` is copied, then unpaused. Requests wait.
+  Nothing of the source is written.
+- The dump is loaded as the new role. A view, trigger or extension that needs
+  another role makes the clone fail.
+- A failure removes everything made under the new domain. The database and the
+  role stay with the caller.
+- An interrupted clone leaves `node-app/<domain>/clone-pending.json`;
+  `site.reconcile` (without a target) and the next clone of that domain unpause
+  the source and remove the half-made copy. Until then the source can still be
+  paused.
+- Passwords and secret values are only in the request file and the client's
+  environment, never in argv, the response, logs or the journal.
+
 ## `cms.maintenance`
 
 `cms maintenance` takes a root-owned JSON request `{kind, state, container,

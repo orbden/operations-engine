@@ -57,6 +57,8 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
+pub mod site_clone;
+
 pub const DEPLOY: &str = "node.deployApp";
 pub const STATUS: &str = "node.appStatus";
 pub const RESTART: &str = "node.restartApp";
@@ -2336,6 +2338,14 @@ case "$1" in
         echo "container-id"; exit 0 ;;
     esac ;;
   rename) mv "$C/c-$2" "$C/c-$3" ;;
+  pause) sed 's/^running/paused/' "$C/c-$last" > "$C/tmp" && mv "$C/tmp" "$C/c-$last" ;;
+  unpause) sed 's/^paused/running/' "$C/c-$last" > "$C/tmp" && mv "$C/tmp" "$C/c-$last" ;;
+  exec)
+    case "$*" in
+      *pg_dump*|*mariadb-dump*) [ -f "$C/fail-dump" ] && exit 1; echo "-- the dump" ;;
+      *COUNT*|*count*) if [ -f "$C/db-not-empty" ]; then echo 3; else echo 0; fi ;;
+      *ON_ERROR_STOP*) [ -f "$C/fail-load" ] && exit 1; cat > "$C/loaded.sql" ;;
+    esac ;;
   stop) sed 's/^running/exited/' "$C/c-$last" > "$C/tmp" && mv "$C/tmp" "$C/c-$last" ;;
   start) sed 's/^exited/running/' "$C/c-$last" > "$C/tmp" && mv "$C/tmp" "$C/c-$last" ;;
   restart) [ -f "$C/c-$last" ] || exit 1 ;;
@@ -3513,5 +3523,193 @@ exit 0"#,
             "{:?}",
             error.protocol()
         );
+    }
+
+    // ── node.cloneApp ────────────────────────────────────────────────────
+
+    const COPY: &str = "copy.example.test";
+
+    /// A deployed source with files, data, a worker and a scheduler.
+    fn clone_host() -> (Host, PathBuf) {
+        let h = host();
+        rust_artifact(&h, RUST_BUILD);
+        h.mark("net-wcp_backend");
+        rust_deploy(&h, ALL, ID).unwrap();
+        let www = h.dir.path().join("www");
+        let source = www.join(DOMAIN);
+        for (path, text) in [
+            ("src/app.rs", "app"),
+            ("Cargo.toml", "[package]"),
+            ("target/debug/big", "x"),
+            (".env", "DATABASE_URL=secret"),
+            (".env.example", "A="),
+        ] {
+            let file = source.join(path);
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(file, text).unwrap();
+        }
+        let data = h.state.join(format!("node-app/{DOMAIN}/data"));
+        fs::create_dir_all(data.join("app/public")).unwrap();
+        fs::write(data.join("app/public/upload.txt"), "mine").unwrap();
+        std::os::unix::fs::symlink("app/public", data.join("link")).unwrap();
+        (h, www)
+    }
+
+    fn clone_request(www: &Path, id: &str) -> site_clone::CloneRequest {
+        let www = www.display();
+        let json = format!(
+            r#"{{"sourceDomain":"{DOMAIN}","sourceRoot":"{www}/{DOMAIN}","domain":"{COPY}","projectRoot":"{www}/{COPY}","image":"{RUST_IMAGE}:{DIGEST}","uid":1000,"gid":1000,"backendNetwork":true,"secretEnv":{{"APP_KEY":"base64:s3cret"}},"database":{{"engine":"postgres","container":"pg","rootPassword":"rootpw","source":"a_db","target":"b_db","user":"b_user","password":"newpw"}}}}"#
+        );
+        site_clone::CloneRequest::parse(&json, id, None).unwrap()
+    }
+
+    fn run_clone(h: &Host, www: &Path, id: &str) -> Result<DeployResult, Error> {
+        let content = TrustedRoot::parse(www).unwrap();
+        let request = clone_request(www, id);
+        h.run(|ctx| site_clone::clone_app(ctx, &content, &request, &CancellationToken::default()))
+    }
+
+    fn copy_name() -> String {
+        node_ingress::container_name(&Domain::parse(COPY).unwrap())
+    }
+
+    fn copy_route(h: &Host) -> PathBuf {
+        h.dir.path().join(format!("ingress/{COPY}.caddyfile"))
+    }
+
+    #[test]
+    fn a_clone_is_a_second_site_and_the_source_is_paused_only_for_the_copy() {
+        let (h, www) = clone_host();
+        let before = h.route();
+        let result = run_clone(&h, &www, ID2).unwrap();
+        assert_eq!(result.domain, COPY);
+        assert_eq!(result.health, "healthy");
+        let root = www.join(COPY);
+        assert_eq!(fs::read_to_string(root.join("src/app.rs")).unwrap(), "app");
+        assert!(root.join(".env.example").exists());
+        assert!(!root.join(".env").exists() && !root.join("target").exists());
+        let scope = h.state.join(format!("node-app/{COPY}"));
+        assert_eq!(
+            fs::read_to_string(scope.join("data/link/upload.txt")).unwrap(),
+            "mine"
+        );
+        assert!(scope.join(format!("releases/{ID}/app")).exists());
+        // Its own copy, not the source's file.
+        fs::write(scope.join("data/app/public/upload.txt"), "theirs").unwrap();
+        let source_upload = h
+            .state
+            .join(format!("node-app/{DOMAIN}/data/app/public/upload.txt"));
+        assert_eq!(fs::read_to_string(source_upload).unwrap(), "mine");
+        assert!(copy_route(&h).exists() && h.route() == before);
+        assert!(!scope.join("clone-pending.json").exists() && !scope.join("clone").exists());
+        assert_eq!(
+            fs::read_to_string(h.control("loaded.sql")).unwrap(),
+            "-- the dump\n"
+        );
+        // Paused before the dump, unpaused before the load; no password in argv.
+        let calls = h.calls();
+        let at = |needle: &str| calls.iter().position(|c| c.contains(needle)).unwrap();
+        assert!(at(&format!("pause {}", name())) < at("pg_dump"));
+        assert!(at("pg_dump") < at(&format!("unpause {}", name())));
+        assert!(at(&format!("unpause {}", name())) < at("ON_ERROR_STOP"));
+        assert!(h.container(&name()).unwrap().starts_with("running"));
+        assert!(
+            !calls
+                .iter()
+                .any(|c| c.contains("rootpw") || c.contains("newpw"))
+        );
+        // No worker, no scheduler, no migration for the copy.
+        for suffix in ["-queue", "-schedule", "-migrate"] {
+            assert!(h.container(&format!("{}{suffix}", copy_name())).is_none());
+        }
+        // The same request again answers from the record.
+        assert!(run_clone(&h, &www, ID2).is_err(), "the domain is taken now");
+    }
+
+    #[test]
+    fn a_failed_clone_leaves_nothing_and_the_source_running() {
+        for failure in ["fail-dump", "fail-load", "unhealthy", "probe-fail"] {
+            let (h, www) = clone_host();
+            h.mark(failure);
+            assert!(run_clone(&h, &www, ID2).is_err(), "{failure}");
+            let scope = h.state.join(format!("node-app/{COPY}"));
+            assert!(!www.join(COPY).exists(), "{failure}");
+            assert!(!copy_route(&h).exists(), "{failure}");
+            assert!(h.container(&copy_name()).is_none(), "{failure}");
+            assert!(!scope.join("clone-pending.json").exists(), "{failure}");
+            for child in ["releases", "data"] {
+                assert_eq!(
+                    fs::read_dir(scope.join(child)).unwrap().count(),
+                    0,
+                    "{failure}"
+                );
+            }
+            assert!(
+                h.container(&name()).unwrap().starts_with("running"),
+                "{failure}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_clone_never_writes_over_something_that_is_there() {
+        let (h, www) = clone_host();
+        h.mark("db-not-empty");
+        assert!(run_clone(&h, &www, ID2).is_err());
+        assert!(!h.calls().iter().any(|c| c.starts_with("pause ")));
+
+        let (h, www) = clone_host();
+        fs::create_dir_all(www.join(COPY)).unwrap();
+        fs::write(www.join(COPY).join("index.html"), "kept").unwrap();
+        assert!(matches!(run_clone(&h, &www, ID2), Err(Error::Conflict(_))));
+        assert!(www.join(COPY).join("index.html").exists());
+
+        let (h, www) = clone_host();
+        std::os::unix::fs::symlink("/etc", www.join(DOMAIN).join("etc")).unwrap();
+        assert!(matches!(run_clone(&h, &www, ID2), Err(Error::Project(_))));
+        assert!(!www.join(COPY).exists());
+    }
+
+    #[test]
+    fn an_interrupted_clone_is_undone_and_the_source_unpaused() {
+        let (h, www) = clone_host();
+        let content = [TrustedRoot::parse(&www).unwrap()];
+        let scope = h.state.join(format!("node-app/{COPY}"));
+        // As a killed engine leaves it: paused source, half a copy, a record.
+        for child in ["locks", "transactions", "audit", "releases/r", "data/half"] {
+            fs::create_dir_all(scope.join(child)).unwrap();
+        }
+        fs::create_dir_all(www.join(COPY)).unwrap();
+        fs::write(www.join(COPY).join("half"), "x").unwrap();
+        fs::write(
+            h.control(&format!("c-{}", name())),
+            "paused|healthy|0|2026-01-01T00:00:00Z|image||false|0|0\n",
+        )
+        .unwrap();
+        fs::write(
+            scope.join("clone-pending.json"),
+            format!(
+                r#"{{"requestId":"{ID2}","domain":"{COPY}","targetRoot":"{}","hadTargetRoot":false,"paused":["{}"]}}"#,
+                www.join(COPY).display(),
+                name()
+            ),
+        )
+        .unwrap();
+        let state = managed(&h.state);
+        assert_eq!(site_clone::pending(&state), [Domain::parse(COPY).unwrap()]);
+        let recovered = h
+            .run(|ctx| {
+                site_clone::recover(
+                    ctx,
+                    &content,
+                    &Domain::parse(COPY).unwrap(),
+                    RequestId::parse(ID3).unwrap(),
+                )
+            })
+            .unwrap();
+        assert_eq!(recovered, site_clone::Recovered::RolledBack);
+        assert!(h.container(&name()).unwrap().starts_with("running"));
+        assert!(!www.join(COPY).exists() && !scope.join("data/half").exists());
+        assert!(site_clone::pending(&state).is_empty());
     }
 }
