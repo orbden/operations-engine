@@ -57,7 +57,7 @@ pub const REMOVE_OPERATION: &str = "runtime.removeConfig";
 /// `/etc/wcp/runtimes/<runtime_id>:/etc/wcp/runtime.d:ro`) — the
 /// `<runtime_id>` segment is consumed by which host directory is mounted,
 /// not present in the container-side path. `activate::activate` uses this
-/// to build the path `caddy validate` is given, since — unlike
+/// to build the path `frankenphp validate` is given, since — unlike
 /// `ingress::activate_live`'s route files — the host and container paths
 /// here are not identical.
 pub const RUNTIME_CONTAINER_CONFIG_DIR: &str = "/etc/wcp/runtime.d";

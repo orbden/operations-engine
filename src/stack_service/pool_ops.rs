@@ -19,7 +19,7 @@ pub fn reload(
                     "exec",
                     "-T",
                     &service,
-                    "caddy",
+                    "frankenphp",
                     "reload",
                     "--config",
                     LIVE_CONFIG_PATH,

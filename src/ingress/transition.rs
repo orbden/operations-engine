@@ -255,16 +255,16 @@ fn undo(root: &ManagedRoot, applied: &[Rename]) -> io::Result<()> {
     }
 }
 
-/// `caddy reload` inside `service`'s container — the same call
+/// `frankenphp reload` inside `service`'s container — the same call
 /// `stack.reloadCaddy` makes, here under the lock this pipeline already
 /// holds.
 pub(crate) fn reload(compose: &compose::Access, service: &str) -> Result<(), ComposeFailure> {
     activate::check(
-        "caddy reload",
+        "frankenphp reload",
         compose.exec(
             service,
             &[
-                "caddy",
+                "frankenphp",
                 "reload",
                 "--config",
                 crate::ingress::LIVE_CONFIG_PATH,

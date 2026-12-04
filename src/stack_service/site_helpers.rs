@@ -87,7 +87,7 @@ pub(super) fn validate_site_config(
             "exec",
             "-T",
             &service,
-            "caddy",
+            "frankenphp",
             "validate",
             "--config",
             &config,

@@ -28,7 +28,7 @@ pub(super) const SCOPE: &str = "stack-service";
 /// The one ingress Compose service (`images/stack/docker-compose.v2.yml`).
 pub const INGRESS_SERVICE: &str = "ingress";
 
-/// Same bound `compose::exec` uses for an in-container `caddy reload`.
+/// Same bound `compose::exec` uses for an in-container `frankenphp reload`.
 pub(super) const RELOAD_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// `docker compose stop` waits up to 10 s per container before it kills;

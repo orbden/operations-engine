@@ -26,7 +26,7 @@ pub struct Activation {
     pub activated: bool,
 }
 
-/// One `caddy validate`/`caddy reload` attempt that did not succeed.
+/// One `frankenphp validate`/`frankenphp reload` attempt that did not succeed.
 /// `Rejected` carries `SubprocessDiagnostics` rather than the child's
 /// output: `docs/protocol.md`'s `details` allowlist forbids putting
 /// captured stdout/stderr into a response, and a rejected Caddyfile's
@@ -62,7 +62,7 @@ pub enum Error {
     /// The file's current contents do not satisfy the request's
     /// `HashGuard`. Nothing was written.
     HashGuardMismatch,
-    /// `caddy validate` rejected the new content, or could not be run.
+    /// `frankenphp validate` rejected the new content, or could not be run.
     /// The live path was never touched.
     ValidateFailed(ComposeFailure),
     /// The reload after activation failed, and the previous state was
@@ -183,7 +183,7 @@ fn activate_live(
     // Deriving the container path from the host path rather than from a
     // compiled-in container-side prefix also fails safe: if `ingress_root`
     // is ever configured somewhere that is not the mounted directory,
-    // `caddy validate` reports a missing file instead of silently
+    // `frankenphp validate` reports a missing file instead of silently
     // validating whatever unrelated file happens to sit at the same
     // relative position inside the container.
     let staged_path = match ingress_root.resolve_existing(&paths.staged) {
@@ -251,7 +251,7 @@ fn activate_live(
 
 /// `RouteTarget::Backup`: a plain hash-guarded atomic write to
 /// `<domain>.maintenance-backup`. No `.tmp` staging, no `.rollback-*`
-/// backup-of-a-backup, no `caddy validate`, no reload — those all exist to
+/// backup-of-a-backup, no `frankenphp validate`, no reload — those all exist to
 /// protect the *live*, Caddy-imported file across a container reload, which
 /// is meaningless for a file Caddy never reads.
 fn activate_backup(
@@ -330,11 +330,11 @@ fn discard(root: &ManagedRoot, path: &SiteRelativePath) {
 
 pub(crate) fn validate(compose: &compose::Access, staged: &str) -> Result<(), ComposeFailure> {
     check(
-        "caddy validate",
+        "frankenphp validate",
         compose.exec(
             INGRESS_SERVICE,
             &[
-                "caddy",
+                "frankenphp",
                 "validate",
                 "--config",
                 staged,
@@ -347,11 +347,11 @@ pub(crate) fn validate(compose: &compose::Access, staged: &str) -> Result<(), Co
 
 pub(crate) fn reload(compose: &compose::Access) -> Result<(), ComposeFailure> {
     check(
-        "caddy reload",
+        "frankenphp reload",
         compose.exec(
             INGRESS_SERVICE,
             &[
-                "caddy",
+                "frankenphp",
                 "reload",
                 "--config",
                 LIVE_CONFIG_PATH,
@@ -512,7 +512,7 @@ mod tests {
         let call = docker.calls("validate").remove(0);
         assert!(
             call.contains(&format!(
-                "exec -T ingress caddy validate --config {} --adapter caddyfile",
+                "exec -T ingress frankenphp validate --config {} --adapter caddyfile",
                 expected.display()
             )),
             "unexpected validate argv: {call}"
@@ -520,7 +520,7 @@ mod tests {
         assert!(Path::new(&expected).is_absolute());
         assert!(
             docker.calls("reload")[0]
-                .contains("caddy reload --config /etc/caddy/Caddyfile --adapter caddyfile"),
+                .contains("frankenphp reload --config /etc/caddy/Caddyfile --adapter caddyfile"),
             "unexpected reload argv"
         );
     }

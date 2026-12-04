@@ -1,7 +1,7 @@
 //! `stack.reloadCaddy`, `stack.stopIdleRuntime`, `stack.ensureRuntime`,
 //! `stack.reloadWorkers` and `stack.flushFpc`: the container mutations the
 //! control panel used to run over raw SSH against the managed WCP Compose
-//! project (`caddy reload`, `stop runtime-<id>`, `up -d runtime-<id>` plus a
+//! project (`frankenphp reload`, `stop runtime-<id>`, `up -d runtime-<id>` plus a
 //! health poll, the worker reload and the Souin cache purge).
 //!
 //! Both take the shared `stacks/wcp` lock (milestone 048) as their outermost

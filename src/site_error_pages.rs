@@ -915,7 +915,7 @@ mod tests {
         assert!(f.leftovers().is_empty());
         assert!(f.caddyfile().contains(ERROR_PAGES_BEGIN));
         let calls = f.calls();
-        assert!(calls.contains("caddy validate"), "{calls}");
+        assert!(calls.contains("frankenphp validate"), "{calls}");
         assert!(calls.contains("s6-svc -r"), "{calls}");
     }
 
@@ -968,7 +968,7 @@ mod tests {
     fn a_failed_activation_removes_pages_and_directory_it_created() {
         let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         let f = Fixture::new();
-        f.fail_on("caddy validate");
+        f.fail_on("frankenphp validate");
         let err = f.run(&f.request(true, ID1, None)).unwrap_err();
         assert!(
             matches!(
@@ -987,7 +987,7 @@ mod tests {
         let f = Fixture::new();
         fs::create_dir_all(f.pages_dir()).unwrap();
         fs::write(f.pages_dir().join("other.txt"), "keep").unwrap();
-        f.fail_on("caddy validate");
+        f.fail_on("frankenphp validate");
         f.run(&f.request(true, ID1, None)).unwrap_err();
         assert!(f.pages_dir().join("other.txt").exists());
         assert!(!f.pages_dir().join("404.html").exists());
