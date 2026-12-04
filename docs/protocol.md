@@ -1986,6 +1986,23 @@ The current rules: `build/assets/<name>-<8 character hash>.<ext>` is
 `public, max-age=31536000, immutable`; every other static file is
 `public, max-age=3600, must-revalidate`.
 
+## `stack.setSiteStaticCache` and `stack.readSiteStaticCache`
+
+`stack set-site-static-cache --runtime-id <id> --domain <domain> --port <port>
+--duration <default|6h|1d|1w|1m> --request-id <uuid>` sets how long browsers may
+keep one PHP site's static files. `default` is the one hour above. The others
+send `public, max-age=<21600|86400|604800|2592000>, must-revalidate`; hashed
+build assets stay immutable for a year either way. The choice is the file
+`static-cache.caddy` in the site's service directory, imported by its process
+`Caddyfile`, so rewriting the `Caddyfile` keeps it and `site.migrateRuntime`
+carries it. The operation validates, restarts and probes the site process and
+restores the previous files on failure (`INVALID_INPUT` for a `Caddyfile` whose
+static cache block is not the engine's, which is left alone).
+
+`stack read-site-static-cache --runtime-id <id> --domain <domain>` returns
+`{"duration": "default"|"6h"|"1d"|"1w"|"1m"|"unknown"}`. `unknown` means the
+files are not ones the engine wrote; it is not the default.
+
 ## `stack.recoverDeploy`
 
 `stack recover-deploy --interrupted-request-id <uuid> --request-id <uuid>`

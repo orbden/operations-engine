@@ -12,6 +12,8 @@ pub const ACTIVATE_SITE_CONFIG_OPERATION: &str = "stack.activateSiteConfig";
 pub const SET_SITE_APP_PROFILE_OPERATION: &str = "stack.setSiteAppProfile";
 pub const SET_SITE_PHP_INI_OPERATION: &str = "stack.setSitePhpIni";
 pub const READ_SITE_PHP_INI_OPERATION: &str = "stack.readSitePhpIni";
+pub const SET_SITE_STATIC_CACHE_OPERATION: &str = "stack.setSiteStaticCache";
+pub const READ_SITE_STATIC_CACHE_OPERATION: &str = "stack.readSiteStaticCache";
 pub const REMOVE_SITE_SERVICE_OPERATION: &str = "stack.removeSiteService";
 
 /// Where each pool sees its own `site_services_root/<runtime id>/` subtree,
