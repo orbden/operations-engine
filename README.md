@@ -55,7 +55,9 @@ its authoritative operation list. The current source includes:
   patch sequence's health wait and restore, and blocks an image that failed.
 - Node applications: `node.build` (npm, pnpm or Yarn classic build in a throw-away, digest-pinned
   container), `node.deployApp`, `node.appStatus`, `node.restartApp` and
-  `node.removeApp` (one container per application; `node.deployApp` can also start a kept release again as a rollback).
+  `node.removeApp` (one container per application; `node.deployApp` can also start a kept release again as a rollback),
+  `node.cloneApp` (a second Laravel Rust site with its own storage and database),
+  `node.recoverClones` (undo interrupted clones).
 - Laravel Rust (beta): `node.build` with `kind: "rust"` (asset step, then `cargo build --release --locked`
   with memory, processor and time limits derived from the server; a server without room is refused with
   `insufficient_resources`) and `node.deployApp` with `adapter: "laravel-rust"` (optional migration before

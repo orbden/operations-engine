@@ -226,6 +226,8 @@ pub const OPERATIONS: &[&str] = &[
     "node.appStatus",
     "node.restartApp",
     "node.removeApp",
+    "node.cloneApp",
+    "node.recoverClones",
     "drupal.automatedCron",
     "drupal.cacheRebuild",
     "drupal.cronRun",
