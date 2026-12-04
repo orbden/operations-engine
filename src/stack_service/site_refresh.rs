@@ -109,7 +109,7 @@ fn refresh_one(
     let tmp_rel = service_rel(runtime_id, domain, "Caddyfile.tmp");
     root.write_atomic(&tmp_rel, updated.as_bytes())
         .map_err(Error::Io)?;
-    if let Err(error) = validate_site_config(ctx, runtime_id, &cdir, cancel) {
+    if let Err(error) = validate_site_config_with(ctx, "frankenphp", runtime_id, &cdir, cancel) {
         let _ = root.remove_file(&tmp_rel);
         return Err(error);
     }

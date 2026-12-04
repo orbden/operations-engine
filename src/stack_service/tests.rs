@@ -2082,6 +2082,12 @@ fn refresh_replaces_the_legacy_block_once_and_keeps_other_edits() {
     assert_eq!(text, format!("{}\n# kept\n", sample_caddyfile(9000)));
     assert_eq!(fs::read_to_string(untouched).unwrap(), own);
     assert!(fixture.calls().iter().any(|c| c.contains("s6-svc -r")));
+    assert!(
+        fixture
+            .calls()
+            .iter()
+            .any(|c| c.contains(" frankenphp validate "))
+    );
 
     let again = refresh_site_cache_headers(&fixture.ctx(), &CancellationToken::default());
     assert_eq!(again, SiteConfigRefresh::default());
