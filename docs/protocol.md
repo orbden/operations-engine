@@ -1100,6 +1100,11 @@ reports interrupted requests of these operations in `operation.incomplete`
 with `recoveredBy: joomla.restoreUpdate`. Extensions are not updated: Joomla's
 console has no command for it.
 
+An interrupted `drupal.updateCore`, `drupal.updatePackages` or `joomla.updateCore`
+row with a complete bundle also carries `restore: {projectRoot, site?: {host,
+directory}}` from the bundle manifest; the bundle id is the row's `requestId`.
+Absent means unknown.
+
 ## `nextcloud.updateCore`, `nextcloud.restoreUpdate`
 
 `nextcloud update-core` and `nextcloud restore-update` accept a root-owned JSON
