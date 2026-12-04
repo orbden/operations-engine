@@ -77,7 +77,19 @@ const MAX_ENV_VALUE: usize = 4096;
 const KEEP_RELEASES: usize = 2;
 const INSTALL_TIMEOUT: Duration = Duration::from_secs(900);
 const DOCKER_TIMEOUT: Duration = Duration::from_secs(60);
-const STOP_GRACE: &str = "20";
+/// How long a Node container gets to stop. Every application and companion
+/// container carries its grace (`--stop-timeout`), which `docker stop` and
+/// `restart` use.
+const NODE_STOP_SECS: u32 = 20;
+/// Laravel Rust: how long the framework drains requests before it exits unless
+/// `SERVER_SHUTDOWN_TIMEOUT` says otherwise, and the most the container is
+/// given (below the timeout of the `docker stop` call).
+const RUST_SHUTDOWN_SECS: u32 = 20;
+const RUST_STOP_MARGIN_SECS: u32 = 5;
+const MAX_STOP_GRACE_SECS: u32 = 80;
+/// Docker's default soft limit of 1024 open files is one per connection.
+const NOFILE: &str = "nofile=65536:65536";
+const RUST_POLL_INTERVAL: Duration = Duration::from_millis(500);
 /// The data services' network of the managed stack (Compose project `wcp`,
 /// network `backend`): a Rust application that uses a managed database joins it.
 const BACKEND_NETWORK: &str = "wcp_backend";
@@ -216,6 +228,17 @@ pub struct DeployRequest {
     health_path: String,
     pub request_id: RequestId,
     pub idempotency_key: Option<IdempotencyKey>,
+}
+
+/// The stop grace of a Laravel Rust container: a little above the
+/// application's own shutdown timeout, so it is not killed while draining.
+fn rust_stop_grace(env: &BTreeMap<String, String>, secret: &BTreeMap<String, String>) -> u32 {
+    env.get("SERVER_SHUTDOWN_TIMEOUT")
+        .or_else(|| secret.get("SERVER_SHUTDOWN_TIMEOUT"))
+        .and_then(|value| value.parse::<u32>().ok())
+        .unwrap_or(RUST_SHUTDOWN_SECS)
+        .saturating_add(RUST_STOP_MARGIN_SECS)
+        .min(MAX_STOP_GRACE_SECS)
 }
 
 impl std::fmt::Debug for DeployRequest {
@@ -689,7 +712,12 @@ fn inspect(ctx: &Context<'_>, name: &str) -> Result<Option<Facts>, Error> {
     })
 }
 
-fn wait_healthy(ctx: &Context<'_>, name: &str, cancel: &CancellationToken) -> Result<(), Error> {
+fn wait_healthy(
+    ctx: &Context<'_>,
+    name: &str,
+    poll_interval: Duration,
+    cancel: &CancellationToken,
+) -> Result<(), Error> {
     let started = std::time::Instant::now();
     loop {
         if cancel.is_cancelled() {
@@ -717,7 +745,7 @@ fn wait_healthy(ctx: &Context<'_>, name: &str, cancel: &CancellationToken) -> Re
                 "the application did not become healthy in time",
             ));
         }
-        std::thread::sleep(ctx.poll_interval);
+        std::thread::sleep(poll_interval);
     }
 }
 
@@ -765,6 +793,15 @@ fn fresh() -> String {
 
 fn route_path(domain: &Domain) -> SiteRelativePath {
     rel(format!("{domain}.caddyfile"))
+}
+
+/// The route this engine writes for an application of `adapter`.
+fn route_for(domain: &Domain, adapter: Adapter) -> String {
+    if adapter.is_rust() {
+        node_ingress::render_laravel_rust(domain)
+    } else {
+        node_ingress::render(domain)
+    }
 }
 
 fn read_route(ctx: &Context<'_>, name: &SiteRelativePath) -> Result<Option<String>, Error> {
@@ -1057,14 +1094,28 @@ impl Role {
             Self::App => adapter.command(),
             Self::Migrate => &["./app", "migrate", "--force"],
             Self::Queue => &["./app", "queue:work"],
+            // To the next minute boundary each time, as cron does; a plain
+            // `sleep 60` adds the run's own time to every period.
             Self::Schedule => &[
                 "sh",
                 "-c",
-                "while true; do ./app schedule:run; sleep 60; done",
+                "while true; do sleep $((60 - $(date +%s) % 60)); ./app schedule:run; done",
             ],
         };
         words.iter().map(|word| (*word).to_owned()).collect()
     }
+}
+
+/// A Laravel Rust application on the backend network listens only on its
+/// address in its own network, where nothing but the ingress is: the PHP pools
+/// of other sites share the backend network and must not reach it. `$1` is an
+/// alias that exists only on the application's network; no address, no start.
+const ISOLATED_APP_SCRIPT: &str =
+    r#"ip=$(getent ahostsv4 "$1") || exit 1; export SERVER_HOST="${ip%% *}"; exec ./app"#;
+
+/// The alias a release is known by on the application's own network only.
+fn own_alias(request: RequestId) -> String {
+    format!("wcp-self-{request}")
 }
 
 /// The container name of `role` for a domain.
@@ -1074,9 +1125,9 @@ fn role_container(domain: &Domain, role: Role) -> String {
 
 /// The shell text of a Laravel Rust health check: a plain HTTP request to the
 /// application's own port, no tool the image does not have.
-fn rust_health_cmd(path: &str) -> String {
+fn rust_health_cmd(host: &str, path: &str) -> String {
     format!(
-        "bash -c 'exec 3<>/dev/tcp/127.0.0.1/{APP_PORT} && printf \"GET {path} HTTP/1.0\\r\\nHost: localhost\\r\\n\\r\\n\" >&3 && read -r status <&3 && case \"$status\" in *\" 200\"*) exit 0;; esac; exit 1'"
+        "bash -c 'exec 3<>/dev/tcp/{host}/{APP_PORT} && printf \"GET {path} HTTP/1.0\\r\\nHost: localhost\\r\\n\\r\\n\" >&3 && read -r status <&3 && case \"$status\" in *\" 200\"*) exit 0;; esac; exit 1'"
     )
 }
 
@@ -1090,8 +1141,13 @@ fn run_args(
 ) -> Vec<String> {
     let rust = req.adapter.is_rust();
     let container = role_container(&req.domain, role);
+    // Isolated: created first and started after its own network is joined, so
+    // the alias it binds to resolves at the first start.
+    let isolated = rust && req.backend_network && role == Role::App;
     let mut args = if role == Role::Migrate {
         argv(&["run", "--rm", "--init", "--name"])
+    } else if isolated {
+        argv(&["create", "--init", "--restart", "unless-stopped", "--name"])
     } else {
         argv(&[
             "run",
@@ -1104,7 +1160,7 @@ fn run_args(
     };
     args.push(container);
     // The application's own network, or the data services' network when it
-    // uses a managed database (it joins its own network right after it starts).
+    // uses a managed database (it joins its own network before it starts).
     let network = if rust && req.backend_network {
         BACKEND_NETWORK.to_owned()
     } else {
@@ -1126,6 +1182,8 @@ fn run_args(
         format!("{}m", req.memory_mb),
         "--memory-swap".into(),
         format!("{}m", req.memory_mb),
+        "--ulimit".into(),
+        NOFILE.into(),
         "--cpu-shares".into(),
         "512".into(),
         "--log-opt".into(),
@@ -1139,6 +1197,15 @@ fn run_args(
         "--label".into(),
         format!("{LABEL_RELEASE}={release}"),
     ];
+    if role != Role::Migrate {
+        let grace = if rust {
+            rust_stop_grace(&req.env, &req.secret_env)
+        } else {
+            NODE_STOP_SECS
+        };
+        parts.push("--stop-timeout".into());
+        parts.push(grace.to_string());
+    }
     if role != Role::App {
         parts.push("--label".into());
         parts.push(format!("{LABEL_ROLE}={}", role.label()));
@@ -1163,8 +1230,6 @@ fn run_args(
     if rust {
         parts.extend([
             "--env".to_owned(),
-            "SERVER_HOST=0.0.0.0".into(),
-            "--env".into(),
             format!("SERVER_PORT={APP_PORT}"),
             "--env".into(),
             "APP_ENV=production".into(),
@@ -1173,6 +1238,9 @@ fn run_args(
             "--env".into(),
             "HOME=/tmp".into(),
         ]);
+        if !isolated {
+            parts.extend(argv(&["--env", "SERVER_HOST=0.0.0.0"]));
+        }
     } else {
         parts.extend([
             "--env".to_owned(),
@@ -1188,8 +1256,10 @@ fn run_args(
         ]);
     }
     if role == Role::App {
-        let health = if rust {
-            rust_health_cmd(&req.health_path)
+        let health = if isolated {
+            rust_health_cmd(&own_alias(req.request_id), &req.health_path)
+        } else if rust {
+            rust_health_cmd("127.0.0.1", &req.health_path)
         } else {
             format!(
                 "node -e \"fetch('http://127.0.0.1:{APP_PORT}/').then(r=>process.exit(r.status<500?0:1)).catch(()=>process.exit(1))\""
@@ -1207,6 +1277,10 @@ fn run_args(
             "--health-start-period".into(),
             "15s".into(),
         ]);
+        if rust {
+            // A compiled application is up at once: do not wait an interval.
+            parts.extend(argv(&["--health-start-interval", "1s"]));
+        }
     }
     args.extend(parts);
     for (name, value) in &req.env {
@@ -1219,7 +1293,12 @@ fn run_args(
     }
     let _ = ctx;
     args.push(req.image.as_str().to_owned());
-    args.extend(role.command(req.adapter));
+    if isolated {
+        args.extend(argv(&["sh", "-c", ISOLATED_APP_SCRIPT, "sh"]));
+        args.push(own_alias(req.request_id));
+    } else {
+        args.extend(role.command(req.adapter));
+    }
     args
 }
 
@@ -1463,7 +1542,7 @@ fn rotate_previous(
         docker_ok(
             ctx,
             "docker stop",
-            &argv(&["stop", "--time", STOP_GRACE, previous_name]),
+            &argv(&["stop", previous_name]),
             Duration::from_secs(90),
             cancel,
         )?;
@@ -1504,7 +1583,7 @@ fn replace_companions(
             docker_ok(
                 ctx,
                 "docker stop",
-                &argv(&["stop", "--time", STOP_GRACE, &previous]),
+                &argv(&["stop", &previous]),
                 Duration::from_secs(90),
                 cancel,
             )?;
@@ -1595,7 +1674,7 @@ fn deploy_steps(
             ));
         }
     }
-    let wanted = node_ingress::render(domain);
+    let wanted = route_for(domain, req.adapter);
     let previous_route = read_route(ctx, &live)?;
     if previous_route
         .as_deref()
@@ -1767,16 +1846,36 @@ fn deploy_steps(
         });
     }
     if req.backend_network {
-        // It started on the data network; the ingress reaches it on its own.
+        // Created on the data network; the ingress reaches it on its own, and
+        // the application listens only there.
         docker_ok(
             ctx,
             "docker network connect",
-            &argv(&["network", "connect", &network, &container]),
+            &argv(&[
+                "network",
+                "connect",
+                "--alias",
+                &own_alias(req.request_id),
+                &network,
+                &container,
+            ]),
+            DOCKER_TIMEOUT,
+            cancel,
+        )?;
+        docker_ok(
+            ctx,
+            "docker start",
+            &argv(&["start", &container]),
             DOCKER_TIMEOUT,
             cancel,
         )?;
     }
-    wait_healthy(ctx, &container, cancel)?;
+    let poll = if req.adapter.is_rust() {
+        ctx.poll_interval.min(RUST_POLL_INTERVAL)
+    } else {
+        ctx.poll_interval
+    };
+    wait_healthy(ctx, &container, poll, cancel)?;
 
     // 5. The hashed client files go where the ingress serves them from, then
     //    the route, then proof through the ingress itself. A file the ingress
@@ -1851,7 +1950,7 @@ fn rollback(ctx: &Context<'_>, req: &DeployRequest, scope: &Scope, progress: &Pr
         &argv(&["rm", "-f", &format!("wcp-node-install-{}", req.request_id)]),
     );
     if let Some(previous_route) = &progress.route_changed {
-        let wanted = node_ingress::render(domain);
+        let wanted = route_for(domain, req.adapter);
         let restored = match previous_route {
             Some(text) => activate_route(ctx, domain, text, Some(&wanted)).is_ok(),
             None => remove_route(ctx, domain, &wanted).is_ok(),
@@ -2028,11 +2127,11 @@ pub fn restart(
             docker_ok(
                 ctx,
                 "docker restart",
-                &argv(&["restart", "--time", STOP_GRACE, &container]),
+                &argv(&["restart", &container]),
                 Duration::from_secs(90),
                 cancel,
             )?;
-            wait_healthy(ctx, &container, cancel)?;
+            wait_healthy(ctx, &container, ctx.poll_interval, cancel)?;
             // The worker and the scheduler restart with the application: they
             // hold the same release in memory.
             for role in [Role::Queue, Role::Schedule] {
@@ -2041,7 +2140,7 @@ pub fn restart(
                     docker_ok(
                         ctx,
                         "docker restart",
-                        &argv(&["restart", "--time", STOP_GRACE, &name]),
+                        &argv(&["restart", &name]),
                         Duration::from_secs(90),
                         cancel,
                     )?;
@@ -2223,11 +2322,11 @@ case "$1" in
   container)
     if [ -f "$C/c-$last" ]; then cat "$C/c-$last"; exit 0; fi
     echo "Error: No such container: $last" >&2; exit 1 ;;
-  run)
+  run|create)
     case "$*" in
       *"npm ci"*|*"corepack pnpm install"*|*"yarn install"*) [ -f "$C/fail-install" ] && exit 1; exit 0 ;;
       *"migrate --force"*) if [ -f "$C/fail-migrate" ]; then echo "migration boom" >&2; exit 1; fi; exit 0 ;;
-      *"--detach"*)
+      *"--detach"*|"create "*)
         [ -f "$C/fail-run" ] && exit 1
         case "$name" in *-queue) [ -f "$C/fail-queue" ] && exit 1 ;; esac
         health=healthy; [ -f "$C/unhealthy" ] && health=unhealthy
@@ -3059,7 +3158,7 @@ exit 0"#,
     fn run_calls(h: &Host) -> Vec<String> {
         h.calls()
             .into_iter()
-            .filter(|c| c.starts_with("run "))
+            .filter(|c| c.starts_with("run ") || c.starts_with("create "))
             .collect()
     }
 
@@ -3122,23 +3221,35 @@ exit 0"#,
             migrate.contains("--env-file"),
             "the secrets reach the migration through the file"
         );
-        assert!(app.contains("--detach") && app.ends_with(" ./app"), "{app}");
+        // Isolated: created, given an address of its own network, started.
+        let alias = format!("wcp-self-{ID}");
+        assert!(app.starts_with("create "), "{app}");
+        assert!(
+            app.ends_with(&format!(" sh -c {ISOLATED_APP_SCRIPT} sh {alias}")),
+            "{app}"
+        );
         for flag in [
             "--read-only",
             "--cap-drop ALL",
             "--user 1000:1000",
-            "SERVER_HOST=0.0.0.0",
             "SERVER_PORT=4321",
             "APP_ENV=production",
             "APP_DEBUG=false",
             "target=/app,readonly",
             "target=/app/storage",
             "--network wcp_backend",
-            "/dev/tcp/127.0.0.1/4321",
+            "/dev/tcp/wcp-self-",
+            "--ulimit nofile=65536:65536",
+            "--stop-timeout 25",
+            "--health-start-interval 1s",
             "GET /up HTTP/1.0",
         ] {
             assert!(app.contains(flag), "{flag} missing in {app}");
         }
+        assert!(
+            !app.contains("SERVER_HOST=0.0.0.0"),
+            "it must not listen on the backend network: {app}"
+        );
         assert!(
             !app.contains("NODE_ENV") && !app.contains("s3cret"),
             "{app}"
@@ -3148,15 +3259,29 @@ exit 0"#,
             "{queue}"
         );
         assert!(
-            schedule.contains("while true; do ./app schedule:run; sleep 60; done"),
+            schedule.ends_with(
+                "while true; do sleep $((60 - $(date +%s) % 60)); ./app schedule:run; done"
+            ),
             "{schedule}"
         );
         assert!(!queue.contains("--health-cmd") && !schedule.contains("--health-cmd"));
 
         // The application joins its own network next to the backend one.
-        assert!(h.calls().iter().any(|c| c
-            == &format!("network connect wcp-node-{DOMAIN} {}", name())
-            || c.starts_with("network connect") && c.ends_with(&name())));
+        let calls = h.calls();
+        let at = |wanted: String| {
+            calls
+                .iter()
+                .position(|c| *c == wanted)
+                .unwrap_or_else(|| panic!("{wanted} in {calls:?}"))
+        };
+        let network = node_ingress::network_name(&Domain::parse(DOMAIN).unwrap());
+        assert!(
+            at(format!(
+                "network connect --alias {alias} {network} {}",
+                name()
+            )) < at(format!("start {}", name())),
+            "the alias exists before the first start"
+        );
         // Companions run the same release; the secret file is gone.
         let release = result.release_id.to_string();
         for role in ["queue", "schedule"] {
@@ -3295,6 +3420,42 @@ exit 0"#,
     }
 
     #[test]
+    fn without_the_backend_network_the_application_listens_as_before() {
+        let h = host();
+        rust_artifact(&h, RUST_BUILD);
+        rust_deploy(&h, "", ID).unwrap();
+        let app = &run_calls(&h)[0];
+        assert!(
+            app.starts_with("run --detach ") && app.ends_with(" ./app"),
+            "{app}"
+        );
+        for flag in ["SERVER_HOST=0.0.0.0", "/dev/tcp/127.0.0.1/4321"] {
+            assert!(app.contains(flag), "{flag} missing in {app}");
+        }
+    }
+
+    #[test]
+    fn the_stop_grace_is_above_the_applications_shutdown_timeout() {
+        let grace = |value: Option<&str>| {
+            let env = value
+                .map(|v| ("SERVER_SHUTDOWN_TIMEOUT".to_owned(), v.to_owned()))
+                .into_iter()
+                .collect();
+            rust_stop_grace(&env, &BTreeMap::new())
+        };
+        for (value, expected) in [
+            (None, 25),
+            (Some("5"), 10),
+            (Some("60"), 65),
+            (Some("600"), 80),
+            (Some("4294967295"), 80),
+            (Some("soon"), 25),
+        ] {
+            assert_eq!(grace(value), expected, "{value:?}");
+        }
+    }
+
+    #[test]
     fn restart_and_remove_reach_the_companions() {
         let h = host();
         rust_artifact(&h, RUST_BUILD);
@@ -3308,7 +3469,7 @@ exit 0"#,
             assert!(
                 h.calls()
                     .iter()
-                    .any(|c| c == &format!("restart --time 20 {}-{role}", name())),
+                    .any(|c| c == &format!("restart {}-{role}", name())),
                 "{role} restarted: {:?}",
                 h.calls()
             );
