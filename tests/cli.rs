@@ -223,6 +223,8 @@ fn capabilities_describe_only_implemented_operations() {
             "stack.setSiteAppProfile",
             "stack.setSitePhpIni",
             "stack.readSitePhpIni",
+            "stack.setSiteStaticCache",
+            "stack.readSiteStaticCache",
             "stack.removeSiteService",
             "docker.prune",
             "docker.containerAction",

@@ -286,6 +286,8 @@ pub const OPERATIONS: &[&str] = &[
     "stack.setSiteAppProfile",
     "stack.setSitePhpIni",
     "stack.readSitePhpIni",
+    "stack.setSiteStaticCache",
+    "stack.readSiteStaticCache",
     "stack.removeSiteService",
     "docker.prune",
     "docker.containerAction",

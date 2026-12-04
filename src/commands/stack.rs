@@ -161,6 +161,24 @@ pub fn run(command: StackCommand) -> Result<Response, ResponseBuildError> {
         StackCommand::ReadSitePhpIni { runtime_id, domain } => {
             read_site_php_ini(&runtime_id, &domain)
         }
+        StackCommand::SetSiteStaticCache {
+            runtime_id,
+            domain,
+            port,
+            duration,
+            request_id,
+            idempotency_key,
+        } => set_site_static_cache(
+            &runtime_id,
+            &domain,
+            port,
+            &duration,
+            &request_id,
+            idempotency_key.as_deref(),
+        ),
+        StackCommand::ReadSiteStaticCache { runtime_id, domain } => {
+            read_site_static_cache(&runtime_id, &domain)
+        }
         StackCommand::ProbeSite {
             kind,
             service,
@@ -517,6 +535,60 @@ fn read_site_php_ini(runtime_id: &str, domain: &str) -> Result<Response, Respons
     };
     run_service_operation(READ_SITE_PHP_INI_OPERATION, |ctx, _cancel| {
         read_site_php_ini(ctx, &request)
+    })
+}
+
+fn set_site_static_cache(
+    runtime_id: &str,
+    domain: &str,
+    port: u16,
+    duration: &str,
+    request_id: &str,
+    idempotency_key: Option<&str>,
+) -> Result<Response, ResponseBuildError> {
+    use crate::stack_service::{
+        SET_SITE_STATIC_CACHE_OPERATION, SetSiteStaticCacheRequest, set_site_static_cache,
+    };
+
+    let request = match SetSiteStaticCacheRequest::parse(
+        runtime_id,
+        domain,
+        port,
+        duration,
+        request_id,
+        idempotency_key,
+    ) {
+        Ok(request) => request,
+        Err(error) => {
+            return Ok(Response::failure(
+                SET_SITE_STATIC_CACHE_OPERATION,
+                ErrorCode::InvalidInput,
+                error.message(),
+            ));
+        }
+    };
+    run_service_operation(SET_SITE_STATIC_CACHE_OPERATION, |ctx, cancel| {
+        set_site_static_cache(ctx, &request, cancel)
+    })
+}
+
+fn read_site_static_cache(runtime_id: &str, domain: &str) -> Result<Response, ResponseBuildError> {
+    use crate::stack_service::{
+        READ_SITE_STATIC_CACHE_OPERATION, ReadSiteStaticCacheRequest, read_site_static_cache,
+    };
+
+    let request = match ReadSiteStaticCacheRequest::parse(runtime_id, domain) {
+        Ok(request) => request,
+        Err(error) => {
+            return Ok(Response::failure(
+                READ_SITE_STATIC_CACHE_OPERATION,
+                ErrorCode::InvalidInput,
+                error.message(),
+            ));
+        }
+    };
+    run_service_operation(READ_SITE_STATIC_CACHE_OPERATION, |ctx, _cancel| {
+        read_site_static_cache(ctx, &request)
     })
 }
 

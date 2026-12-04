@@ -266,7 +266,7 @@ impl Backend for HostBackend<'_> {
         to: &RuntimeId,
         domain: &Domain,
     ) -> Result<(), StepError> {
-        stack_step(stack_service::carry_site_ini_files(
+        stack_step(stack_service::carry_site_files(
             self.stack, from, to, domain,
         ))
     }
