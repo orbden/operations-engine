@@ -201,6 +201,7 @@ fn capabilities_describe_only_implemented_operations() {
             "system.activateAutoupdatesConfig",
             "system.installAutoupdates",
             "system.installBasePackages",
+            "system.installNetdata",
             "system.installDocker",
             "system.grantDockerAccess",
             "system.startDocker",

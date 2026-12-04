@@ -2313,3 +2313,11 @@ number is `git rev-list --count <commit>` for a commit on `main`, so a later
 build has a higher one; `engineVersion` is for people and release names and is
 raised by hand. A build that does not say is `null`: a client must treat its age
 as unknown.
+
+## `system.installNetdata`
+
+`system install-netdata` installs the Netdata agent from Netdata's apt
+repository (key compiled in), on the releases `system.installDocker` accepts.
+`netdata.conf` with `bind to = localhost` is written first. A Netdata that is
+already there is left alone (`changed: false`); a foreign `netdata.conf` without
+one is refused. The result is `{changed, completedAtUnixSecs}`.
