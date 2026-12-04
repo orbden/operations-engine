@@ -2304,3 +2304,12 @@ The account must be in `/etc/passwd` (`NOT_FOUND` otherwise) and the `docker` gr
 the host lacks: `ca-certificates curl git cron python3 openssl bind9-dnsutils tar
 gzip`. Nothing from the request is installed. The result is `{installed,
 completedAtUnixSecs}`; `installed` is empty on a complete host.
+
+## Build identity
+
+`version` reports `build.gitCommit` and `build.buildNumber`, both set by whoever
+builds the binary (`OPS_ENGINE_GIT_COMMIT`, `OPS_ENGINE_BUILD_NUMBER`). The
+number is `git rev-list --count <commit>` for a commit on `main`, so a later
+build has a higher one; `engineVersion` is for people and release names and is
+raised by hand. A build that does not say is `null`: a client must treat its age
+as unknown.
