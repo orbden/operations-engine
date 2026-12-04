@@ -25,6 +25,11 @@ pub fn run(command: SystemCommand) -> Result<Response, ResponseBuildError> {
             request_id,
             idempotency_key,
         } => install_docker(&request_id, idempotency_key.as_deref()),
+        SystemCommand::GrantDockerAccess {
+            user,
+            request_id,
+            idempotency_key,
+        } => grant_docker_access(&user, &request_id, idempotency_key.as_deref()),
         SystemCommand::StartDocker {
             request_id,
             idempotency_key,
@@ -557,6 +562,70 @@ fn install_docker(request_id: &str, key: Option<&str>) -> Result<Response, Respo
             OPERATION,
             ErrorCode::UnsupportedPlatform,
             "system.installDocker requires a Debian or Ubuntu host",
+        ))
+    }
+}
+
+fn grant_docker_access(
+    user: &str,
+    request_id: &str,
+    key: Option<&str>,
+) -> Result<Response, ResponseBuildError> {
+    const OPERATION: &str = "system.grantDockerAccess";
+    #[cfg(unix)]
+    {
+        use crate::{config::EngineConfig, filesystem::ManagedRoot, system_docker_access as op};
+        let config = match EngineConfig::load_root_owned(std::path::Path::new(CONFIG_PATH)) {
+            Ok(v) => v,
+            Err(_) => {
+                return Ok(Response::failure(
+                    OPERATION,
+                    ErrorCode::Internal,
+                    crate::commands::CONFIG_UNAVAILABLE_MESSAGE,
+                ));
+            }
+        };
+        let request = match op::Request::parse(user, request_id, key) {
+            Ok(v) => v,
+            Err(_) => {
+                return Ok(Response::failure(
+                    OPERATION,
+                    ErrorCode::InvalidInput,
+                    "user, request-id or idempotency-key is invalid",
+                ));
+            }
+        };
+        let state = match ManagedRoot::open(&config.state_root) {
+            Ok(v) => v,
+            Err(_) => {
+                return Ok(Response::failure(
+                    OPERATION,
+                    ErrorCode::Internal,
+                    "engine state root is unavailable",
+                ));
+            }
+        };
+        let ctx = op::Context {
+            engine_state: &state,
+            passwd_file: std::path::Path::new(crate::ssh_authorized_keys::PASSWD_FILE),
+            group_file: std::path::Path::new(op::GROUP_FILE),
+            usermod_program: "usermod",
+        };
+        match op::execute(&ctx, &request, &CancellationToken::default()) {
+            Ok(v) | Err(op::Error::PostCommit { result: v }) => Response::success(OPERATION, v),
+            Err(e) => {
+                let (code, message) = e.protocol();
+                Ok(Response::failure(OPERATION, code, &message))
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (user, request_id, key);
+        Ok(Response::failure(
+            OPERATION,
+            ErrorCode::UnsupportedPlatform,
+            "system.grantDockerAccess requires a Linux host",
         ))
     }
 }

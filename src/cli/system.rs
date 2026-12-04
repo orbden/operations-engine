@@ -33,6 +33,16 @@ pub enum SystemCommand {
         #[arg(long = "idempotency-key")]
         idempotency_key: Option<String>,
     },
+    /// Add a local account to the `docker` group (equal to root on the
+    /// host). Sessions opened earlier keep their old groups.
+    GrantDockerAccess {
+        #[arg(long)]
+        user: String,
+        #[arg(long = "request-id")]
+        request_id: String,
+        #[arg(long = "idempotency-key")]
+        idempotency_key: Option<String>,
+    },
     /// Start the host Docker service through a fixed platform action.
     StartDocker {
         #[arg(long = "request-id")]
@@ -263,6 +273,7 @@ impl SystemCommand {
             Self::ActivateAutoupdatesConfig { .. } => "system.activateAutoupdatesConfig",
             Self::InstallAutoupdates { .. } => "system.installAutoupdates",
             Self::InstallDocker { .. } => "system.installDocker",
+            Self::GrantDockerAccess { .. } => "system.grantDockerAccess",
             Self::StartDocker { .. } => "system.startDocker",
             Self::PruneDocker { .. } => "docker.prune",
             Self::ContainerAction { .. } => "docker.containerAction",
