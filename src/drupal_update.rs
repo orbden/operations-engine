@@ -1148,6 +1148,11 @@ pub fn execute(
         &audit_path,
         &AuditRecord::result(req.request_id, true, None),
     );
+    // `reconcile` leaves the bundle a restore asks for to the restore itself,
+    // so the record of the run that died is closed once the restore worked.
+    if req.recovery_id.is_some() {
+        reconcile::close_interrupted(&scope, req.request_id, None);
+    }
     drop(lock);
     Ok(result)
 }
