@@ -81,13 +81,6 @@ pub fn run() -> Result<Response, ResponseBuildError> {
             &limits,
             &cancellation,
         ),
-        inspect_dependency(
-            "caddy",
-            &["version"],
-            &["site.configure"],
-            &limits,
-            &cancellation,
-        ),
     ];
 
     warnings.extend(
