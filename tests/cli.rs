@@ -316,11 +316,7 @@ fn doctor_is_deterministic_with_controlled_dependencies() {
     use std::{fs, os::unix::fs::PermissionsExt};
 
     let directory = tempfile::tempdir().expect("temporary directory should be created");
-    for (name, version) in [
-        ("git", "git test 1.0"),
-        ("docker", "docker test 1.0"),
-        ("caddy", "caddy test 1.0"),
-    ] {
+    for (name, version) in [("git", "git test 1.0"), ("docker", "docker test 1.0")] {
         let path = directory.path().join(name);
         fs::write(&path, format!("#!/bin/sh\nprintf '%s\\n' '{version}'\n"))
             .expect("fake dependency should be written");
