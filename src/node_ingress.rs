@@ -13,6 +13,11 @@
 //! inline code. Responses are compressed, versioned `/_astro/*` assets are
 //! cached as immutable and every other response keeps the application's own
 //! cache headers. Caddy keeps its upstream connections alive by default.
+//!
+//! A Laravel Rust application has its own form of the route: its versioned
+//! Vite files (`/build/assets/*`) are cached as immutable when they are found,
+//! and a request that arrives while the container is being replaced waits for
+//! the new one (`lb_try_duration`) instead of getting a 502.
 
 use crate::{site::Domain, util::sha256_hex};
 
@@ -53,6 +58,8 @@ enum Form {
     /// Any published client file (`favicon`, `robots.txt`, images, the hashed
     /// files); the unhashed ones get a short cache lifetime.
     Published,
+    /// [`Form::Published`] with what a Laravel Rust application adds.
+    LaravelRust,
 }
 
 /// The route this engine writes today: a file the build published to the
@@ -60,6 +67,11 @@ enum Form {
 /// request, and any file not published, goes to the application.
 pub fn render(domain: &Domain) -> String {
     render_with(domain, Form::Published)
+}
+
+/// The route of a Laravel Rust application.
+pub fn render_laravel_rust(domain: &Domain) -> String {
+    render_with(domain, Form::LaravelRust)
 }
 
 /// Routes written by earlier releases of this engine. A host still on one is
@@ -73,7 +85,9 @@ fn earlier_forms(domain: &Domain) -> [String; 2] {
 
 /// `text` is a route this engine wrote for `domain`, in any form.
 pub fn is_managed(domain: &Domain, text: &str) -> bool {
-    text == render(domain) || earlier_forms(domain).iter().any(|form| form == text)
+    text == render(domain)
+        || text == render_laravel_rust(domain)
+        || earlier_forms(domain).iter().any(|form| form == text)
 }
 
 /// The first form, for tests that adopt it.
@@ -102,6 +116,17 @@ fn render_with(domain: &Domain, form: Form) -> String {
         "    @versioned path /_astro/*".to_owned(),
         "    header @versioned Cache-Control \"public, max-age=31536000, immutable\"".to_owned(),
     ];
+    let rust = form == Form::LaravelRust;
+    if rust {
+        // Only a file that was found: a 404 must not be cached for a year.
+        lines.extend([
+            "    @build_assets path /build/assets/*".to_owned(),
+            "    header @build_assets {".to_owned(),
+            "        Cache-Control \"public, max-age=31536000, immutable\"".to_owned(),
+            "        match status 200 304".to_owned(),
+            "    }".to_owned(),
+        ]);
+    }
     let proxied = form != Form::Proxy;
     if proxied {
         lines.push("    @published {".to_owned());
@@ -117,7 +142,7 @@ fn render_with(domain: &Domain, form: Form) -> String {
             "    handle @published {".to_owned(),
             format!("        root * {root}"),
         ]);
-        if form == Form::Published {
+        if form != Form::HashedOnly {
             lines.extend([
                 "        @unhashed not path /_astro/*".to_owned(),
                 "        header @unhashed Cache-Control \"public, max-age=3600\"".to_owned(),
@@ -134,8 +159,15 @@ fn render_with(domain: &Domain, form: Form) -> String {
         format!("{pad}    reverse_proxy {upstream}:{APP_PORT} {{"),
         format!("{pad}        header_up X-Request-ID {{http.request.uuid}}"),
         format!("{pad}        header_down X-Request-ID {{http.request.uuid}}"),
-        format!("{pad}    }}"),
     ]);
+    if rust {
+        // Only a connection that could not be made is tried again.
+        lines.extend([
+            format!("{pad}        lb_try_duration 15s"),
+            format!("{pad}        lb_try_interval 250ms"),
+        ]);
+    }
+    lines.push(format!("{pad}    }}"));
     if proxied {
         lines.push("    }".to_owned());
     }
@@ -245,6 +277,21 @@ mod tests {
         assert!(!is_managed(&d, "app.example.test {\n    respond 200\n}\n"));
         assert!(!is_managed(&d, &render(&domain("other.example.test"))));
         assert_eq!(assets_dir_name(&d), "app.example.test-assets");
+    }
+
+    #[test]
+    fn only_the_laravel_rust_route_caches_build_assets_and_waits_for_the_container() {
+        let d = domain("app.example.test");
+        let rust = render_laravel_rust(&d);
+        assert!(rust.contains("@build_assets path /build/assets/*\n"));
+        assert!(rust.contains("        match status 200 304\n"));
+        assert!(rust.contains("lb_try_duration 15s"));
+        assert_eq!(rust.matches('{').count(), rust.matches('}').count());
+        assert!(is_managed(&d, &rust));
+        assert!(!is_managed(&domain("other.example.test"), &rust));
+        for absent in ["/build/assets", "lb_try"] {
+            assert!(!render(&d).contains(absent), "{absent}");
+        }
     }
 
     #[test]

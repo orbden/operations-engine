@@ -1589,8 +1589,8 @@ result without building again. Publishing a static artifact is
 
 `adapter: "laravel-rust"` runs the artifact of a Rust `node.build` (see above):
 the release is the artifact as it is (nothing is installed), the command is
-`./app`, the environment is `SERVER_HOST=0.0.0.0`, `SERVER_PORT=4321`,
-`APP_ENV=production`, `APP_DEBUG=false` (the caller's `env` may override the
+`./app`, the environment is `SERVER_HOST=0.0.0.0` (see `backendNetwork`),
+`SERVER_PORT=4321`, `APP_ENV=production`, `APP_DEBUG=false` (the caller's `env` may override the
 last two; `SERVER_HOST` and `SERVER_PORT` are reserved), and `storage/` of the
 release is the writable data directory (a mount at `/app/storage`). The health
 check asks the application's own port for `healthPath` (default `/up`) and
@@ -1600,14 +1600,30 @@ the release is prepared and **before** the previous container steps aside, so
 the old application serves during it; a migration that fails stops the deploy
 with nothing else changed, and one that already ran is not undone by a later
 failure. `queue` starts a worker (`./app queue:work`) and `schedule` a
-scheduler (a loop that runs `./app schedule:run` every minute) as containers of
+scheduler (a loop that sleeps to the next minute boundary and runs
+`./app schedule:run`; a run longer than a minute skips boundaries) as containers of
 the same release named `<container>-queue` and `<container>-schedule`; each is
 replaced with the old one kept aside until the deploy commits, restored if it
 fails, and stopped and removed when a deploy no longer asks for it.
 `backendNetwork` starts the containers on the managed stack's data network
 (`wcp_backend`; the deploy is refused with `conflict` when it does not exist)
 and joins the application to its own network, so it reaches its managed
-database. `node.appStatus` adds `queue` and `schedule` (the state of each
+database. Other containers of the data network (the PHP pools of other sites)
+must not reach the application, so there it listens only on its address in its
+own network: the container is created, joined to that network under the alias
+`wcp-self-<requestId>`, then started; at every start it resolves the alias,
+sets `SERVER_HOST` to that address and runs `./app` (no address, no start). The
+health check uses the same alias, and the application does not listen on
+loopback. An application that ignores `SERVER_HOST` is not isolated.
+
+A Laravel Rust route additionally sets
+`Cache-Control: public, max-age=31536000, immutable` on `/build/assets/*`
+responses with status 200 or 304, and retries a connection it could not make to
+the application for up to 15 s (`lb_try_duration`), so requests that arrive
+while the container is replaced wait instead of getting a 502. Its containers
+are created with a stop timeout 5 s above `SERVER_SHUTDOWN_TIMEOUT` (from `env`
+or `secretEnv`; 20 s when absent; at most 80 s) and the health check starts at
+a 1 s interval. `node.appStatus` adds `queue` and `schedule` (the state of each
 container, `absent`, or null when docker could not be asked), and
 `node.restartApp` and `node.removeApp` act on them too.
 
@@ -1640,14 +1656,16 @@ and joins the ingress to it, moves a previous container aside and starts the
 application: the release is mounted read-only at `/app`, a data directory at
 `/data`; the container runs as the given non-root identity with all capabilities
 dropped, `no-new-privileges`, a read-only root file system and a `/tmp` tmpfs,
-memory (swap equal) and PID limits, bounded logs, `--restart unless-stopped` and
+memory (swap equal) and PID limits, 65536 open files, a stop timeout
+(20 s for Node; kept on the container), bounded logs, `--restart unless-stopped` and
 a health check against its own port; it publishes no host port and shares a
 network only with the ingress. `secretEnv` reaches the container through a
 root-only env file that is removed as soon as the container exists; secrets are
 never in argv, in the response, in the transaction state or in logs. The
 engine waits until the health check passes, writes the domain's route through
 `ingress.activateConfig`'s machinery (a reverse proxy to this container only,
-compression, security headers on this route, immutable caching of `/_astro/*`)
+compression, security headers on this route, immutable caching of `/_astro/*`;
+the Laravel Rust form is described above)
 and requests `/` through the ingress. Any failure removes the new container and
 release, restores the previous container and route and reports the failing
 step; if that undo itself fails the code is `ROLLBACK_INCOMPLETE`. The result
