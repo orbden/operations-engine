@@ -1726,6 +1726,20 @@ operations:
   `resources/`, `storage/`) are those of `kind: "rust"`. `binary` and
   `nodeImage` mean nothing to Go and are refused; `package` is refused for any
   other kind. A plain Rust program is built by `kind: "rust"` as before.
+- **Build cache.** A `kind: "go"` or `kind: "rust"` build keeps the toolchain's
+  caches between builds of the same project, so it compiles only what changed:
+  Go's build and module caches, Cargo's registry and `target/`. They live in
+  `node-build/<project hash>/cache/<go|rust>` and are mounted read-write at
+  `/cache` of the sandbox (`GOCACHE=/cache/go-build`,
+  `GOMODCACHE=/cache/go-mod`, `CARGO_HOME=/cache/cargo`,
+  `CARGO_TARGET_DIR=/cache/target`). One cache per project, never shared: a
+  project reads only what its own builds wrote. The engine throws a cache away
+  whole, and the build log says why (`== cache ==`: `fresh`, `reused (N MiB)`,
+  `reset: ...`), when the toolchain image changed, when it holds more than 4 GiB
+  or 400000 entries, or when it cannot be read completely; links in it are
+  never followed. A cache that cannot be prepared is skipped (the build runs in
+  the staging copy as before, and the log says `unavailable`). It stays after
+  `node.removeApp`; a build with another project root has its own.
 - `node.deployApp` with `adapter: "compiled"` runs the artifact as `./app` with
   the Laravel Rust container settings (read-only, no capabilities, its own
   network, the same stop grace, the retry of a connection that could not be made)
