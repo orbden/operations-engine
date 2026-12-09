@@ -19,6 +19,11 @@ pub fn run(command: NodeCommand) -> Result<Response, ResponseBuildError> {
             request_id,
             idempotency_key,
         } => deploy_app(&request_file, &request_id, idempotency_key.as_deref()),
+        NodeCommand::SetCompanions {
+            request_file,
+            request_id,
+            idempotency_key,
+        } => set_companions(&request_file, &request_id, idempotency_key.as_deref()),
         NodeCommand::AppStatus { domain } => app_status(&domain),
         NodeCommand::RecoverClones { request_id } => recover_clones_command(&request_id),
         NodeCommand::CloneApp {
@@ -268,7 +273,44 @@ fn deploy_app(
     request_id: &str,
     idempotency_key: Option<&str>,
 ) -> Result<Response, ResponseBuildError> {
-    let operation = node_app::DEPLOY;
+    deploy_shaped(
+        node_app::DEPLOY,
+        path,
+        request_id,
+        idempotency_key,
+        node_app::deploy,
+    )
+}
+
+/// `node.setCompanions` takes a deploy request (the running release and the
+/// caller's secrets) and starts or stops the queue worker and the scheduler.
+fn set_companions(
+    path: &std::path::Path,
+    request_id: &str,
+    idempotency_key: Option<&str>,
+) -> Result<Response, ResponseBuildError> {
+    deploy_shaped(
+        node_app::SET_COMPANIONS,
+        path,
+        request_id,
+        idempotency_key,
+        node_app::set_companions,
+    )
+}
+
+/// An operation whose request is a deploy request, in the project root the
+/// config allows.
+fn deploy_shaped<T: serde::Serialize>(
+    operation: &'static str,
+    path: &std::path::Path,
+    request_id: &str,
+    idempotency_key: Option<&str>,
+    run: fn(
+        &node_app::Context<'_>,
+        &node_app::DeployRequest,
+        &crate::process::CancellationToken,
+    ) -> Result<T, node_app::Error>,
+) -> Result<Response, ResponseBuildError> {
     #[cfg(unix)]
     {
         let json = match read_root_owned_content_file(path) {
@@ -303,7 +345,7 @@ fn deploy_app(
                     .ok_or("project root is outside configured content roots")
             },
             |context| {
-                node_app::deploy(
+                run(
                     context,
                     &request,
                     &crate::process::CancellationToken::default(),
@@ -317,7 +359,7 @@ fn deploy_app(
         Ok(Response::failure(
             operation,
             ErrorCode::UnsupportedPlatform,
-            "node.deployApp requires a Unix host",
+            "this operation requires a Unix host",
         ))
     }
 }

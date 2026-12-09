@@ -773,6 +773,16 @@ pub enum NodeCommand {
         #[arg(long = "idempotency-key")]
         idempotency_key: Option<String>,
     },
+    /// Start or stop the queue worker and the scheduler of the running Laravel
+    /// Rust release, without touching the application.
+    SetCompanions {
+        #[arg(long = "request-file")]
+        request_file: PathBuf,
+        #[arg(long = "request-id")]
+        request_id: String,
+        #[arg(long = "idempotency-key")]
+        idempotency_key: Option<String>,
+    },
     /// Read the state of a domain's Node application container.
     AppStatus {
         #[arg(long = "domain")]
@@ -821,6 +831,7 @@ impl NodeCommand {
         match self {
             Self::Build { .. } => "node.build",
             Self::DeployApp { .. } => "node.deployApp",
+            Self::SetCompanions { .. } => "node.setCompanions",
             Self::AppStatus { .. } => "node.appStatus",
             Self::RestartApp { .. } => "node.restartApp",
             Self::RemoveApp { .. } => "node.removeApp",
