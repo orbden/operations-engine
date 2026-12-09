@@ -161,6 +161,7 @@ fn request_error_message(error: node_build::RequestError) -> &'static str {
         E::InvalidLimit => "memory or timeout is outside the allowed range",
         E::InvalidKind => "kind must be node or rust, and the Rust fields belong to rust only",
         E::InvalidBinary => "binary is required for a Rust build and must be a Cargo binary name",
+        E::InvalidPackage => "package must be a relative Go package path such as . or ./cmd/web",
         E::InvalidRequestId => "request-id is not a canonical UUID",
         E::InvalidIdempotencyKey => "idempotency-key is invalid",
     }

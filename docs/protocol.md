@@ -1709,6 +1709,38 @@ this operation's route (another route is left alone and `routeRemoved` is
 stays unless `deleteData` is `true`. Advertised as `node.deployApp`,
 `node.appStatus`, `node.restartApp` and `node.removeApp`.
 
+## Compiled applications: `adapter: "compiled"` and `kind: "go"`
+
+Advertised as `node.compiledApp`. Any compiled web application that is not
+Laravel Rust (a Go program, a plain Rust one) is built and run by the same
+operations:
+
+- `node.build` with `kind: "go"` builds a Go module: `go build -trimpath` of
+  `package` (a relative Go package path such as `.` or `./cmd/web`; default `.`;
+  never absolute, never `..`, never starting with `-`) into the binary `app`,
+  with `CGO_ENABLED=0`, `GOFLAGS=-mod=readonly` and `GOTOOLCHAIN=local`. A
+  `go.mod` that asks for a newer Go than the image has is refused by `go`, never
+  fetched. `go.mod` is required; the module cache and the build cache live in the
+  staging copy. The sandbox, the memory, processor and time limits (taken from
+  the server, as for Rust) and the artifact layout (`app`, `public/`,
+  `resources/`, `storage/`) are those of `kind: "rust"`. `binary` and
+  `nodeImage` mean nothing to Go and are refused; `package` is refused for any
+  other kind. A plain Rust program is built by `kind: "rust"` as before.
+- `node.deployApp` with `adapter: "compiled"` runs the artifact as `./app` with
+  the Laravel Rust container settings (read-only, no capabilities, its own
+  network, the same stop grace, the retry of a connection that could not be made)
+  but none of Laravel's: no `migrate`, `queue` or `schedule` (refused with
+  `invalid_input`), no `APP_ENV`/`APP_DEBUG`, no `storage/` mount. The
+  application listens on `PORT` and `SERVER_PORT` (4321; `HOST` and `SERVER_HOST`
+  are `0.0.0.0`, see `backendNetwork`), may write to `/data` (`WCP_DATA_DIR`) and
+  reads its release at `/app`. The health check asks `healthPath` (default `/`)
+  and passes on any answer below 500. `backendNetwork` works as for Laravel Rust
+  (the application must read `SERVER_HOST` to be isolated). `node.appStatus`,
+  `node.restartApp`, `node.removeApp` are shared; `node.setCompanions` refuses a
+  compiled application.
+- Its route retries a connection for up to 15 s like Laravel Rust's, without
+  `/build/assets` caching.
+
 ## `node.setCompanions`
 
 `ops-engine node set-companions --request-file F --request-id U [--idempotency-key K]`

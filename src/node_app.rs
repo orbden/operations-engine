@@ -99,6 +99,8 @@ const BACKEND_NETWORK: &str = "wcp_backend";
 const MIGRATE_TIMEOUT: Duration = Duration::from_secs(600);
 /// The health path a Laravel Rust application answers 200 on by default.
 const DEFAULT_HEALTH_PATH: &str = "/up";
+/// A compiled application that is not Laravel has no `/up`: the root answers.
+const COMPILED_HEALTH_PATH: &str = "/";
 const MAX_OUTPUT: usize = 64 * 1024;
 /// Environment names the engine sets itself.
 const RESERVED_ENV: [&str; 10] = [
@@ -122,6 +124,9 @@ pub enum Adapter {
     AstroNode,
     /// A compiled Laravel Rust application (the artifact of a Rust build).
     LaravelRust,
+    /// Any other compiled application, Go or Rust (the artifact of a Rust
+    /// or Go build): `./app`, no migration, worker or scheduler.
+    Compiled,
 }
 
 impl Adapter {
@@ -129,6 +134,7 @@ impl Adapter {
         match value {
             "astro-node" => Some(Self::AstroNode),
             "laravel-rust" => Some(Self::LaravelRust),
+            "compiled" => Some(Self::Compiled),
             _ => None,
         }
     }
@@ -137,6 +143,7 @@ impl Adapter {
         match self {
             Self::AstroNode => "astro-node",
             Self::LaravelRust => "laravel-rust",
+            Self::Compiled => "compiled",
         }
     }
 
@@ -144,18 +151,26 @@ impl Adapter {
     const fn entry(self) -> &'static str {
         match self {
             Self::AstroNode => "dist/server/entry.mjs",
-            Self::LaravelRust => crate::node_build::RUST_ARTIFACT_BINARY,
+            Self::LaravelRust | Self::Compiled => crate::node_build::RUST_ARTIFACT_BINARY,
         }
     }
 
     const fn command(self) -> &'static [&'static str] {
         match self {
             Self::AstroNode => &["node", "./dist/server/entry.mjs"],
-            Self::LaravelRust => &["./app"],
+            Self::LaravelRust | Self::Compiled => &["./app"],
         }
     }
 
-    const fn is_rust(self) -> bool {
+    /// A compiled binary: the release is the artifact as it is (nothing is
+    /// installed), health is an HTTP request to the application's own port.
+    const fn is_compiled(self) -> bool {
+        matches!(self, Self::LaravelRust | Self::Compiled)
+    }
+
+    /// Laravel Rust only: migration, queue worker, scheduler and the
+    /// framework's own environment.
+    const fn is_laravel(self) -> bool {
         matches!(self, Self::LaravelRust)
     }
 }
@@ -340,19 +355,22 @@ impl DeployRequest {
             return Err(RequestError::InvalidEnv);
         }
         let adapter = Adapter::parse(&plan.adapter).ok_or(RequestError::InvalidAdapter)?;
-        // The Rust-only fields mean nothing to another adapter: refused, not ignored.
-        if !adapter.is_rust()
-            && (plan.migrate
-                || plan.queue
-                || plan.schedule
-                || plan.backend_network
-                || plan.health_path.is_some())
+        // The fields of another adapter mean nothing to this one: refused, not
+        // ignored. Migration, worker and scheduler are Laravel Rust's; the
+        // data network and the health path belong to every compiled adapter.
+        if (!adapter.is_laravel() && (plan.migrate || plan.queue || plan.schedule))
+            || (!adapter.is_compiled() && (plan.backend_network || plan.health_path.is_some()))
         {
             return Err(RequestError::InvalidAdapter);
         }
-        let health_path = plan
-            .health_path
-            .unwrap_or_else(|| DEFAULT_HEALTH_PATH.to_owned());
+        let health_path = plan.health_path.unwrap_or_else(|| {
+            if adapter.is_laravel() {
+                DEFAULT_HEALTH_PATH
+            } else {
+                COMPILED_HEALTH_PATH
+            }
+            .to_owned()
+        });
         if !valid_health_path(&health_path) {
             return Err(RequestError::InvalidHealthPath);
         }
@@ -811,10 +829,10 @@ fn route_path(domain: &Domain) -> SiteRelativePath {
 
 /// The route this engine writes for an application of `adapter`.
 fn route_for(domain: &Domain, adapter: Adapter) -> String {
-    if adapter.is_rust() {
-        node_ingress::render_laravel_rust(domain)
-    } else {
-        node_ingress::render(domain)
+    match adapter {
+        Adapter::LaravelRust => node_ingress::render_laravel_rust(domain),
+        Adapter::Compiled => node_ingress::render_compiled(domain),
+        Adapter::AstroNode => node_ingress::render(domain),
     }
 }
 
@@ -1187,6 +1205,15 @@ fn role_container(domain: &Domain, role: Role) -> String {
     format!("{}{}", node_ingress::container_name(domain), role.suffix())
 }
 
+/// The health check of a compiled application that is not Laravel: any answer
+/// below 500 counts, as for a Node application (a root that redirects or asks
+/// for a login is alive).
+fn compiled_health_cmd(host: &str, path: &str) -> String {
+    format!(
+        "bash -c 'exec 3<>/dev/tcp/{host}/{APP_PORT} && printf \"GET {path} HTTP/1.0\\r\\nHost: localhost\\r\\n\\r\\n\" >&3 && read -r status <&3 && code=${{status#* }} && code=${{code%% *}} && [ \"$code\" -lt 500 ] 2>/dev/null'"
+    )
+}
+
 /// The shell text of a Laravel Rust health check: a plain HTTP request to the
 /// application's own port, no tool the image does not have.
 fn rust_health_cmd(host: &str, path: &str) -> String {
@@ -1203,7 +1230,7 @@ fn run_args(
     role: Role,
     env_file: Option<&Path>,
 ) -> Vec<String> {
-    let rust = req.adapter.is_rust();
+    let rust = req.adapter.is_compiled();
     let container = role_container(&req.domain, role);
     // Isolated: created first and started after its own network is joined, so
     // the alias it binds to resolves at the first start.
@@ -1286,12 +1313,16 @@ fn run_args(
         format!(
             "type=bind,source={},target={}",
             scope.dir.join("data").display(),
-            if rust { "/app/storage" } else { "/data" }
+            if req.adapter.is_laravel() {
+                "/app/storage"
+            } else {
+                "/data"
+            }
         ),
         "--workdir".into(),
         "/app".into(),
     ]);
-    if rust {
+    if req.adapter.is_laravel() {
         parts.extend([
             "--env".to_owned(),
             format!("SERVER_PORT={APP_PORT}"),
@@ -1304,6 +1335,27 @@ fn run_args(
         ]);
         if !isolated {
             parts.extend(argv(&["--env", "SERVER_HOST=0.0.0.0"]));
+        }
+    } else if rust {
+        // Any other compiled application: the port under both usual names,
+        // the data directory it may write to, nothing of Laravel's.
+        parts.extend([
+            "--env".to_owned(),
+            format!("PORT={APP_PORT}"),
+            "--env".into(),
+            format!("SERVER_PORT={APP_PORT}"),
+            "--env".into(),
+            "WCP_DATA_DIR=/data".into(),
+            "--env".into(),
+            "HOME=/tmp".into(),
+        ]);
+        if !isolated {
+            parts.extend(argv(&[
+                "--env",
+                "HOST=0.0.0.0",
+                "--env",
+                "SERVER_HOST=0.0.0.0",
+            ]));
         }
     } else {
         parts.extend([
@@ -1320,10 +1372,17 @@ fn run_args(
         ]);
     }
     if role == Role::App {
+        let health_cmd = |host: &str| {
+            if req.adapter.is_laravel() {
+                rust_health_cmd(host, &req.health_path)
+            } else {
+                compiled_health_cmd(host, &req.health_path)
+            }
+        };
         let health = if isolated {
-            rust_health_cmd(&own_alias(req.request_id), &req.health_path)
+            health_cmd(&own_alias(req.request_id))
         } else if rust {
-            rust_health_cmd("127.0.0.1", &req.health_path)
+            health_cmd("127.0.0.1")
         } else {
             format!(
                 "node -e \"fetch('http://127.0.0.1:{APP_PORT}/').then(r=>process.exit(r.status<500?0:1)).catch(()=>process.exit(1))\""
@@ -1504,7 +1563,7 @@ fn carry_hashed(previous: &ManagedRoot, to: &ManagedRoot) {
 /// The files that prove a build artifact or a kept release has the layout of
 /// `adapter`.
 fn required_files(adapter: Adapter) -> Vec<&'static str> {
-    if adapter.is_rust() {
+    if adapter.is_compiled() {
         vec![adapter.entry()]
     } else {
         vec!["package.json", adapter.entry()]
@@ -1707,7 +1766,7 @@ fn deploy_steps(
                 .open_managed_dir(&rel(format!("node-build/{hash}/artifacts/{build_id}")))
                 .map_err(|_| Error::Project("the build artifact does not exist"))?;
             // A Rust artifact is the whole release: nothing is installed.
-            let manager = if req.adapter.is_rust() {
+            let manager = if req.adapter.is_compiled() {
                 None
             } else {
                 Some(PackageManager::detect(&artifact).map_err(|_| {
@@ -1718,8 +1777,10 @@ fn deploy_steps(
             };
             for needed in required_files(req.adapter) {
                 if !artifact.exists(&rel(needed)) {
-                    return Err(Error::Project(if req.adapter.is_rust() {
+                    return Err(Error::Project(if req.adapter.is_laravel() {
                         "the build artifact is not a Rust build (build it with kind: rust)"
+                    } else if req.adapter.is_compiled() {
+                        "the build artifact is not a compiled build (build it with kind: rust or go)"
                     } else {
                         "the build artifact is not a server build (build it with server: true)"
                     }));
@@ -1906,7 +1967,7 @@ fn deploy_steps(
             cancel,
         )?;
     }
-    let poll = if req.adapter.is_rust() {
+    let poll = if req.adapter.is_compiled() {
         ctx.poll_interval.min(RUST_POLL_INTERVAL)
     } else {
         ctx.poll_interval
@@ -1920,7 +1981,7 @@ fn deploy_steps(
     activate_route(ctx, domain, &wanted, previous_route.as_deref())?;
     progress.route_changed = Some(previous_route.clone());
     probe_through_ingress(ctx, domain)?;
-    if req.adapter.is_rust() {
+    if req.adapter.is_laravel() {
         replace_companions(
             ctx,
             req,
@@ -2167,7 +2228,7 @@ pub fn set_companions(
     let DeploySource::Release(release) = req.source else {
         return Err(Error::Project("name the running release (releaseId)"));
     };
-    if !req.adapter.is_rust() {
+    if !req.adapter.is_laravel() {
         return Err(Error::Project(
             "only a Laravel Rust application has a queue worker and a scheduler",
         ));
@@ -3981,5 +4042,130 @@ exit 0"#,
         assert!(h.container(&name()).unwrap().starts_with("running"));
         assert!(!www.join(COPY).exists() && !scope.join("data/half").exists());
         assert!(site_clone::pending(&state).is_empty());
+    }
+
+    // ── Other compiled applications (Go, plain Rust) ──────────────────────
+
+    fn compiled_plan(extra: &str) -> String {
+        format!(
+            r#"{{"domain":"{DOMAIN}","projectRoot":"{ROOT}","buildId":"{RUST_BUILD}","image":"{RUST_IMAGE}:{DIGEST}","uid":1000,"gid":1000,"adapter":"compiled"{extra}}}"#
+        )
+    }
+
+    fn compiled_deploy(h: &Host, extra: &str, id: &str) -> Result<DeployResult, Error> {
+        let request = DeployRequest::parse(&compiled_plan(extra), id, None).unwrap();
+        h.run(|ctx| deploy(ctx, &request, &CancellationToken::default()))
+    }
+
+    #[test]
+    fn the_fields_of_laravel_are_refused_for_a_compiled_application() {
+        let ok = |extra: &str| DeployRequest::parse(&compiled_plan(extra), ID, None);
+        assert!(ok("").is_ok());
+        assert!(ok(r#","healthPath":"/healthz""#).is_ok());
+        assert!(ok(r#","backendNetwork":true"#).is_ok());
+        for field in [
+            r#","migrate":true"#,
+            r#","queue":true"#,
+            r#","schedule":true"#,
+        ] {
+            assert_eq!(
+                ok(field).unwrap_err(),
+                RequestError::InvalidAdapter,
+                "{field}"
+            );
+        }
+        for name in ["PORT", "HOST", "SERVER_HOST", "SERVER_PORT"] {
+            assert_eq!(
+                ok(&format!(r#","env":{{"{name}":"1"}}"#)).unwrap_err(),
+                RequestError::InvalidEnv,
+                "{name}"
+            );
+        }
+        // The root answers unless the caller names another path.
+        assert_eq!(ok("").unwrap().health_path, "/");
+        assert_eq!(
+            DeployRequest::parse(&rust_plan(""), ID, None)
+                .unwrap()
+                .health_path,
+            "/up"
+        );
+    }
+
+    #[test]
+    fn a_compiled_application_runs_as_app_with_its_port_and_a_data_directory() {
+        let h = host();
+        rust_artifact(&h, RUST_BUILD);
+        let result = compiled_deploy(&h, r#","env":{"GREETING":"hi"}"#, ID).unwrap();
+        assert_eq!(result.health, "healthy");
+        let runs = run_calls(&h);
+        assert_eq!(runs.len(), 1, "no migration, worker or scheduler: {runs:?}");
+        let app = &runs[0];
+        for flag in [
+            "--read-only",
+            "--cap-drop ALL",
+            "--user 1000:1000",
+            "PORT=4321",
+            "SERVER_PORT=4321",
+            "HOST=0.0.0.0",
+            "SERVER_HOST=0.0.0.0",
+            "WCP_DATA_DIR=/data",
+            "target=/app,readonly",
+            "target=/data",
+            "GREETING=hi",
+            "-lt 500",
+            "GET / HTTP/1.0",
+        ] {
+            assert!(app.contains(flag), "{flag} missing in {app}");
+        }
+        for absent in [
+            "APP_ENV",
+            "APP_DEBUG",
+            "/app/storage",
+            "NODE_ENV",
+            "GET /up ",
+        ] {
+            assert!(!app.contains(absent), "{absent} in {app}");
+        }
+        assert!(app.ends_with(" ./app"), "{app}");
+        // Its own route: the retry, none of Laravel's paths.
+        let route = h.route().expect("a route");
+        assert!(route.contains("lb_try_duration 15s"), "{route}");
+        assert!(!route.contains("/build/assets"), "{route}");
+        assert!(node_ingress::is_managed(
+            &Domain::parse(DOMAIN).unwrap(),
+            &route
+        ));
+    }
+
+    #[test]
+    fn a_compiled_application_has_no_workers_to_switch() {
+        let h = host();
+        rust_artifact(&h, RUST_BUILD);
+        let release = compiled_deploy(&h, "", ID).unwrap().release_id.to_string();
+        let plan = format!(
+            r#"{{"domain":"{DOMAIN}","projectRoot":"{ROOT}","releaseId":"{release}","image":"{RUST_IMAGE}:{DIGEST}","uid":1000,"gid":1000,"adapter":"compiled"}}"#
+        );
+        let request = DeployRequest::parse(&plan, ID2, None).unwrap();
+        let error = h
+            .run(|ctx| set_companions(ctx, &request, &CancellationToken::default()))
+            .unwrap_err();
+        assert_eq!(error.protocol().0, ErrorCode::InvalidInput);
+        assert!(error.protocol().1.contains("Laravel Rust"));
+    }
+
+    #[test]
+    fn a_compiled_application_is_isolated_on_the_data_network_like_laravel() {
+        let h = host();
+        rust_artifact(&h, RUST_BUILD);
+        h.mark("net-wcp_backend");
+        compiled_deploy(&h, r#","backendNetwork":true"#, ID).unwrap();
+        let app = &run_calls(&h)[0];
+        assert!(app.starts_with("create "), "{app}");
+        assert!(app.contains("--network wcp_backend"), "{app}");
+        assert!(
+            app.ends_with(&format!(" sh -c {ISOLATED_APP_SCRIPT} sh wcp-self-{ID}")),
+            "{app}"
+        );
+        assert!(!app.contains("SERVER_HOST=0.0.0.0"), "{app}");
     }
 }
