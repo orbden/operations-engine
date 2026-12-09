@@ -5,7 +5,11 @@
 //! in a Rust image whose memory, processor and time limits come from the
 //! server (`rust_limits`); a server that cannot spare them is refused before
 //! anything starts. The artifact is the binary as `app` next to `public/`,
-//! `resources/` and `storage/`.
+//! `resources/` and `storage/`. `kind: "go"` is the same for a Go module:
+//! `go build -trimpath` of the requested package with `CGO_ENABLED=0` and
+//! `GOTOOLCHAIN=local` (a `go.mod` that asks for a newer Go than the image
+//! has is refused by `go`, never fetched), the same limits and the same
+//! artifact layout.
 //!
 //! The project is copied into an engine-private staging directory (without
 //! `node_modules`, `.git`, `.env*` and `.npmrc`, so the build never sees the
@@ -110,6 +114,9 @@ struct Plan {
     /// Rust only: the binary to build (`cargo build --bin <name>`).
     #[serde(default)]
     binary: Option<String>,
+    /// Go only: the `main` package to build (default `.`).
+    #[serde(default)]
+    package: Option<String>,
 }
 
 /// What the build produces.
@@ -117,6 +124,7 @@ struct Plan {
 pub enum Kind {
     Node,
     Rust,
+    Go,
 }
 
 #[derive(Debug)]
@@ -134,7 +142,9 @@ pub struct Request {
     kind: Kind,
     node_image: Option<ImageReference>,
     binary: Option<String>,
-    /// Rust only: the caller's ceiling for the memory limit, never above what
+    /// Go only: the `main` package to build.
+    package: Option<String>,
+    /// Rust and Go only: the caller's ceiling for the memory limit, never above what
     /// the server can spare.
     memory_cap: Option<u32>,
     pub request_id: RequestId,
@@ -152,6 +162,7 @@ pub enum RequestError {
     InvalidLimit,
     InvalidKind,
     InvalidBinary,
+    InvalidPackage,
     InvalidRequestId,
     InvalidIdempotencyKey,
 }
@@ -161,6 +172,19 @@ fn valid_binary(value: &str) -> bool {
     let first = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
     let rest = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-');
     crate::util::charset_ok(value, 64, first, rest)
+}
+
+/// A Go package path below the module root (`.`, `./cmd/web`): relative, no
+/// `..`, never starts with `-` (so it cannot be read as a `go` option).
+fn valid_go_package(value: &str) -> bool {
+    value.len() <= 128
+        && !value.starts_with(['-', '/'])
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-' | b'/'))
+        && value
+            .split('/')
+            .all(|part| !part.is_empty() && (part == "." || !part.bytes().all(|b| b == b'.')))
 }
 
 /// An npm script name: the first character is never `-`, so it cannot be
@@ -213,13 +237,29 @@ impl Request {
         let kind = match plan.kind.as_deref() {
             None | Some("node") => Kind::Node,
             Some("rust") => Kind::Rust,
+            Some("go") => Kind::Go,
             Some(_) => return Err(RequestError::InvalidKind),
         };
+        if kind != Kind::Go && plan.package.is_some() {
+            return Err(RequestError::InvalidKind);
+        }
+        let mut package = None;
         let (node_image, binary) = match kind {
             Kind::Node => {
                 if plan.node_image.is_some() || plan.binary.is_some() {
                     return Err(RequestError::InvalidKind);
                 }
+                (None, None)
+            }
+            Kind::Go => {
+                if plan.node_image.is_some() || plan.binary.is_some() {
+                    return Err(RequestError::InvalidKind);
+                }
+                let wanted = plan.package.unwrap_or_else(|| ".".to_owned());
+                if !valid_go_package(&wanted) {
+                    return Err(RequestError::InvalidPackage);
+                }
+                package = Some(wanted);
                 (None, None)
             }
             Kind::Rust => {
@@ -261,7 +301,8 @@ impl Request {
             kind,
             node_image,
             binary,
-            memory_cap: (kind == Kind::Rust).then_some(plan.memory_mb).flatten(),
+            package,
+            memory_cap: (kind != Kind::Node).then_some(plan.memory_mb).flatten(),
             request_id: RequestId::parse(request_id).map_err(|_| RequestError::InvalidRequestId)?,
             idempotency_key: key
                 .map(IdempotencyKey::parse)
@@ -874,6 +915,19 @@ fn build_rust(
     }
 
     let release = open_output(&work, &["target".to_owned(), "release".to_owned()])?;
+    package_compiled(scope, &work, id, &release, binary)
+}
+
+/// The artifact of a compiled application: the binary as `app` next to the
+/// directories it needs (`public/`, `resources/`, `storage/`; a missing one is
+/// an empty one, `storage/` is only a mount point).
+fn package_compiled(
+    scope: &ManagedRoot,
+    work: &ManagedRoot,
+    id: RequestId,
+    release: &ManagedRoot,
+    binary: &str,
+) -> Result<Built, Error> {
     let artifact_rel = rel(format!("artifacts/{id}"));
     scope.create_dir_all(&artifact_rel).map_err(Error::Io)?;
     scope.set_mode(&artifact_rel, 0o755).map_err(Error::Io)?;
@@ -904,8 +958,7 @@ fn build_rust(
     };
     for name in RUST_ARTIFACT_DIRS {
         let target = descend_create(&artifact, &[name.to_owned()])?;
-        // A missing directory is an empty one: `storage/` is only a mount point.
-        if let Ok(from) = open_output(&work, &[name.to_owned()]) {
+        if let Ok(from) = open_output(work, &[name.to_owned()]) {
             copy_tree(&from, &target, &rules, 0, &mut taken)?;
         }
     }
@@ -914,6 +967,79 @@ fn build_rust(
         files: taken.files,
         bytes: taken.bytes,
     })
+}
+
+/// A Go module: `go build` of one package with limits taken from this server.
+/// No shell: `env` sets the variables, the package passed the path check
+/// (never starts with `-`).
+fn build_go(
+    ctx: &Context<'_>,
+    req: &Request,
+    scope: &ManagedRoot,
+    scope_dir: &Path,
+    log: &mut String,
+    cancel: &CancellationToken,
+) -> Result<Built, Error> {
+    let id = req.request_id;
+    let package = req
+        .package
+        .as_deref()
+        .ok_or(Error::Project("a Go build needs a package"))?;
+    let limits = (ctx.host_facts)(ctx.state_path)
+        .and_then(|facts| crate::rust_limits::derive(&facts, req.memory_cap))
+        .map_err(|refusal| Error::Resources(refusal.message()))?;
+    log.push_str(&format!(
+        "== limits ==\nmemory {} MiB, {} jobs, {} s (from this server)\n\n",
+        limits.memory_mb, limits.jobs, limits.timeout_secs
+    ));
+
+    let (_source, work) = stage(req, scope, skip_for_rust)?;
+    if !has_file(&work, "go.mod")? {
+        return Err(Error::Project(
+            "go.mod is required (the build uses the locked module versions)",
+        ));
+    }
+    let work_dir = scope_dir.join("work").join(id.to_string());
+    if cancel.is_cancelled() {
+        return Err(Error::Cancelled);
+    }
+    let procs = format!("GOMAXPROCS={}", limits.jobs);
+    let output = run_container(
+        ctx,
+        req,
+        &RunSpec {
+            image: &req.image,
+            memory_mb: limits.memory_mb,
+            timeout: Duration::from_secs(limits.timeout_secs),
+        },
+        &work_dir,
+        "go-build",
+        &[
+            "env",
+            "GOCACHE=/work/.gocache",
+            "GOMODCACHE=/work/.gomodcache",
+            "GOFLAGS=-mod=readonly",
+            "GOTOOLCHAIN=local",
+            "CGO_ENABLED=0",
+            &procs,
+            "go",
+            "build",
+            "-trimpath",
+            "-o",
+            "/work/.out/app",
+            package,
+        ],
+        log,
+        cancel,
+    )?;
+    if !exited_ok(&output) {
+        return Err(Error::Build {
+            phase: "the go build",
+            diagnostics: SubprocessDiagnostics::from_output(ctx.docker_program, &output),
+        });
+    }
+    let built = open_output(&work, &[".out".to_owned()])?;
+    package_compiled(scope, &work, id, &built, "app")
 }
 
 fn build(
@@ -1088,6 +1214,7 @@ pub fn execute(
         match req.kind {
             Kind::Node => build(ctx, req, &scope, &scope_dir, &mut log, cancel),
             Kind::Rust => build_rust(ctx, req, &scope, &scope_dir, &mut log, cancel),
+            Kind::Go => build_go(ctx, req, &scope, &scope_dir, &mut log, cancel),
         }
     };
     // The staging copy is never kept; a failed build keeps only its log.
@@ -2038,6 +2165,195 @@ exit 0
             fs::read_to_string(scope.join("logs").join(format!("{ID}.log")))
                 .unwrap()
                 .contains("cargo boom")
+        );
+    }
+
+    // ── Go modules ───────────────────────────────────────────────────────
+
+    const GO_IMAGE: &str = "docker.io/library/golang:1-bookworm";
+
+    fn go_plan(project: &Path, extra: &str) -> String {
+        format!(
+            r#"{{"projectRoot":"{}","image":"{GO_IMAGE}@sha256:{DIGEST}","uid":1000,"gid":1000,"kind":"go"{extra}}}"#,
+            project.display()
+        )
+    }
+
+    /// A Go module with the files a build must keep (`public/`) and ones it
+    /// must not stage (`.env`, `.git`).
+    fn go_fixture(fail: &str) -> Fixture {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state");
+        fs::create_dir(&state).unwrap();
+        let root = dir.path().join("site");
+        fs::create_dir_all(root.join("cmd/web")).unwrap();
+        fs::write(root.join("go.mod"), "module example.test/app\n\ngo 1.24\n").unwrap();
+        fs::write(root.join("cmd/web/main.go"), "package main\nfunc main() {}").unwrap();
+        fs::create_dir_all(root.join("public")).unwrap();
+        fs::write(root.join("public/robots.txt"), "User-agent: *\n").unwrap();
+        fs::write(root.join(".env"), "SECRET=1").unwrap();
+        fs::create_dir_all(root.join(".git")).unwrap();
+        let path = dir.path().join("fake-docker");
+        fs::write(
+            &path,
+            format!(
+                r#"#!/bin/sh
+printf '%s\n' "$*" >> '{log}'
+src=$(printf '%s' "$*" | sed -n 's/.*source=\([^,]*\),.*/\1/p')
+case "$*" in
+  "rm -f"*) exit 0 ;;
+  *"go build"*)
+    case "{fail}" in go) echo "go boom"; exit 1;; esac
+    ls -A "$src" > '{listing}'
+    mkdir -p "$src/.out" && printf 'ELF' > "$src/.out/app" && chmod 755 "$src/.out/app" ;;
+esac
+exit 0
+"#,
+                log = dir.path().join("calls.log").display(),
+                listing = dir.path().join("staged-go.ls").display(),
+                fail = fail,
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        let docker = path.to_string_lossy().into_owned();
+        Fixture {
+            dir,
+            state,
+            project: root,
+            docker,
+        }
+    }
+
+    fn run_go(
+        f: &Fixture,
+        extra: &str,
+        host: fn(&Path) -> Result<crate::rust_limits::HostFacts, crate::rust_limits::Refusal>,
+    ) -> Result<BuildResult, Error> {
+        let state = managed(&f.state);
+        let ctx = Context {
+            engine_state: &state,
+            state_path: &f.state,
+            docker_program: &f.docker,
+            host_facts: host,
+        };
+        let request = Request::parse(&go_plan(&f.project, extra), ID, None).unwrap();
+        execute(&ctx, &request, &CancellationToken::default())
+    }
+
+    #[test]
+    fn go_requests_are_validated_in_full() {
+        let root = Path::new("/var/www/site");
+        let ok = |extra: &str| Request::parse(&go_plan(root, extra), ID, None);
+        assert!(ok("").is_ok());
+        assert!(ok(r#","package":"./cmd/web""#).is_ok());
+        assert!(ok(r#","package":".""#).is_ok());
+        assert!(ok(r#","memoryMb":4096"#).is_ok());
+        for package in [
+            "", "-x", "/abs", "../x", "a/../b", "a//b", "a b", "...", "./...", "a;b", "a\\nb",
+            "a/", "ü",
+        ] {
+            assert_eq!(
+                ok(&format!(r#","package":"{package}""#)).unwrap_err(),
+                RequestError::InvalidPackage,
+                "{package:?}"
+            );
+        }
+        // The fields of another kind are refused, not ignored.
+        for extra in [r#","binary":"x""#, &node_image_extra()] {
+            assert_eq!(ok(extra).unwrap_err(), RequestError::InvalidKind, "{extra}");
+        }
+        for plan in [
+            rust_plan(root, r#","package":".""#),
+            format!(
+                r#"{{"projectRoot":"/var/www/site","image":"{GO_IMAGE}@sha256:{DIGEST}","uid":1000,"gid":1000,"package":"."}}"#
+            ),
+        ] {
+            assert_eq!(
+                Request::parse(&plan, ID, None).unwrap_err(),
+                RequestError::InvalidKind,
+                "{plan}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_go_module_is_built_with_limits_from_the_server() {
+        let f = go_fixture("");
+        let result = run_go(&f, r#","package":"./cmd/web""#, roomy_host).unwrap();
+        let artifact = Path::new(&result.artifact_path);
+        let app = artifact.join("app");
+        assert_eq!(fs::read(&app).unwrap(), b"ELF");
+        assert_eq!(
+            fs::metadata(&app).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+        assert_eq!(
+            fs::read_to_string(artifact.join("public/robots.txt")).unwrap(),
+            "User-agent: *\n"
+        );
+        assert!(artifact.join("storage").is_dir());
+        assert!(!artifact.join(".env").exists() && !artifact.join(".out").exists());
+
+        let recorded = calls(f.dir.path());
+        assert_eq!(recorded.len(), 1, "{recorded:?}");
+        let call = &recorded[0];
+        for flag in [
+            "--user 1000:1000",
+            "--cap-drop ALL",
+            "--security-opt no-new-privileges",
+            "--read-only",
+            "--memory 6964m",
+            "golang:1-bookworm@sha256:",
+            "env GOCACHE=/work/.gocache GOMODCACHE=/work/.gomodcache GOFLAGS=-mod=readonly GOTOOLCHAIN=local CGO_ENABLED=0 GOMAXPROCS=6",
+            "go build -trimpath -o /work/.out/app ./cmd/web",
+        ] {
+            assert!(call.contains(flag), "{flag} missing in {call}");
+        }
+        assert!(
+            !call.contains("docker.sock") && !call.contains("--privileged"),
+            "{call}"
+        );
+        let staged = fs::read_to_string(f.dir.path().join("staged-go.ls")).unwrap();
+        let names: Vec<&str> = staged.lines().collect();
+        assert!(
+            names.contains(&"go.mod") && !names.contains(&".env"),
+            "{names:?}"
+        );
+        assert!(!names.contains(&".git"), "{names:?}");
+    }
+
+    #[test]
+    fn a_go_project_without_go_mod_or_room_never_starts_a_container() {
+        let f = go_fixture("");
+        fs::remove_file(f.project.join("go.mod")).unwrap();
+        let (code, message) = run_go(&f, "", roomy_host).unwrap_err().protocol();
+        assert_eq!(code, ErrorCode::InvalidInput);
+        assert!(message.starts_with("go.mod is required"), "{message}");
+        assert!(calls(f.dir.path()).is_empty());
+
+        let f = go_fixture("");
+        fn poor(_: &Path) -> Result<crate::rust_limits::HostFacts, crate::rust_limits::Refusal> {
+            Ok(crate::rust_limits::HostFacts {
+                mem_total: 1 << 30,
+                mem_available: 1 << 29,
+                cpus: 1,
+                disk_free: 1 << 30,
+            })
+        }
+        assert!(run_go(&f, "", poor).is_err());
+        assert!(calls(f.dir.path()).is_empty());
+    }
+
+    #[test]
+    fn a_failed_go_build_is_reported_with_its_output() {
+        let f = go_fixture("go");
+        let error = run_go(&f, "", roomy_host).unwrap_err();
+        assert_eq!(error.protocol().0, ErrorCode::SubprocessFailed);
+        assert!(
+            error.protocol().1.contains("go build"),
+            "{:?}",
+            error.protocol()
         );
     }
 }

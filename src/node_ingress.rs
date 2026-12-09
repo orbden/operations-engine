@@ -60,6 +60,9 @@ enum Form {
     Published,
     /// [`Form::Published`] with what a Laravel Rust application adds.
     LaravelRust,
+    /// [`Form::Published`] with the retry of a compiled application, none of
+    /// Laravel's paths.
+    Compiled,
 }
 
 /// The route this engine writes today: a file the build published to the
@@ -72,6 +75,11 @@ pub fn render(domain: &Domain) -> String {
 /// The route of a Laravel Rust application.
 pub fn render_laravel_rust(domain: &Domain) -> String {
     render_with(domain, Form::LaravelRust)
+}
+
+/// The route of any other compiled application (Go, Rust).
+pub fn render_compiled(domain: &Domain) -> String {
+    render_with(domain, Form::Compiled)
 }
 
 /// Routes written by earlier releases of this engine. A host still on one is
@@ -87,6 +95,7 @@ fn earlier_forms(domain: &Domain) -> [String; 2] {
 pub fn is_managed(domain: &Domain, text: &str) -> bool {
     text == render(domain)
         || text == render_laravel_rust(domain)
+        || text == render_compiled(domain)
         || earlier_forms(domain).iter().any(|form| form == text)
 }
 
@@ -116,8 +125,8 @@ fn render_with(domain: &Domain, form: Form) -> String {
         "    @versioned path /_astro/*".to_owned(),
         "    header @versioned Cache-Control \"public, max-age=31536000, immutable\"".to_owned(),
     ];
-    let rust = form == Form::LaravelRust;
-    if rust {
+    let rust = matches!(form, Form::LaravelRust | Form::Compiled);
+    if form == Form::LaravelRust {
         // Only a file that was found: a 404 must not be cached for a year.
         lines.extend([
             "    @build_assets path /build/assets/*".to_owned(),
@@ -299,5 +308,20 @@ mod tests {
         let d = domain("app.example.test");
         assert_eq!(render(&d), render(&domain("app.example.test")));
         assert_ne!(render(&d), render(&domain("other.example.test")));
+    }
+
+    #[test]
+    fn a_compiled_route_retries_a_connection_but_has_nothing_of_laravel() {
+        let d = domain("app.example.test");
+        let route = render_compiled(&d);
+        assert!(route.contains("lb_try_duration 15s"), "{route}");
+        for absent in ["/build/assets", "match status"] {
+            assert!(!route.contains(absent), "{absent}");
+        }
+        assert_eq!(route.matches('{').count(), route.matches('}').count());
+        assert!(is_managed(&d, &route));
+        assert!(!is_managed(&domain("other.example.test"), &route));
+        assert_ne!(route, render_laravel_rust(&d));
+        assert_ne!(route, render(&d));
     }
 }
