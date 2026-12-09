@@ -1709,6 +1709,29 @@ this operation's route (another route is left alone and `routeRemoved` is
 stays unless `deleteData` is `true`. Advertised as `node.deployApp`,
 `node.appStatus`, `node.restartApp` and `node.removeApp`.
 
+## `node.setCompanions`
+
+`ops-engine node set-companions --request-file F --request-id U [--idempotency-key K]`
+starts or stops the queue worker and the scheduler of the **running** Laravel
+Rust release, and nothing else. The request is a deploy request of
+`adapter: "laravel-rust"` that names the running release with `releaseId`
+(not `buildId`) and carries the same `image`, `uid`, `gid`, `memoryMb`, `env`,
+`secretEnv` and `backendNetwork` as the deploy, with `queue` and `schedule` as
+the wish for each container. The engine keeps no secrets between requests: they
+reach the containers through the same root-only file as at a deploy, removed at
+the end. The application is not restarted, a container that already is as
+asked (running when wanted, absent when not) is left alone, and an unchanged
+request is a no-op.
+
+Refused: `conflict` when `releaseId` is not the release the application
+container runs, when the application is not running or when `backendNetwork` is
+asked and the network does not exist; `invalid_input` for a `buildId`,
+another adapter or a domain that is not deployed. A container that fails to
+start is undone as at a deploy (the old one comes back), and the application
+keeps running. The result is `{domain, queue, schedule, changedAtUnixSecs}`;
+`queue` and `schedule` are docker's own word, `absent`, or null when docker
+could not be asked. Advertised as `node.setCompanions`.
+
 ## `node.cloneApp`
 
 `ops-engine node clone-app --request-file F --request-id U [--idempotency-key K]`

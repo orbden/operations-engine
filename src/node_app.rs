@@ -63,6 +63,7 @@ pub const DEPLOY: &str = "node.deployApp";
 pub const STATUS: &str = "node.appStatus";
 pub const RESTART: &str = "node.restartApp";
 pub const REMOVE: &str = "node.removeApp";
+pub const SET_COMPANIONS: &str = "node.setCompanions";
 
 /// The ingress container of the managed stack (also named by
 /// `site.publishStatic`).
@@ -440,6 +441,17 @@ pub struct RestartResult {
     pub domain: String,
     pub health: String,
     pub restarted_at_unix_secs: u64,
+}
+
+/// What `node.setCompanions` leaves: docker's own word for each container,
+/// `absent` when there is none, `null` when docker could not be asked.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CompanionsResult {
+    pub domain: String,
+    pub queue: Option<String>,
+    pub schedule: Option<String>,
+    pub changed_at_unix_secs: u64,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -1050,6 +1062,56 @@ impl Drop for SecretFile<'_> {
     }
 }
 
+/// The root-only env file of a request's secrets, `None` when it has none. The
+/// guard removes it on every path; the path is never in argv or a log.
+fn secret_env_file<'a>(
+    scope: &'a Scope,
+    id: RequestId,
+    secrets: &BTreeMap<String, String>,
+) -> Result<Option<(SecretFile<'a>, PathBuf)>, Error> {
+    if secrets.is_empty() {
+        return Ok(None);
+    }
+    let secrets_rel = rel(format!("secrets/{id}.env"));
+    let mut text = String::new();
+    for (name, value) in secrets {
+        text.push_str(&format!("{name}={value}\n"));
+    }
+    scope
+        .root
+        .write_atomic_private(&secrets_rel, text.as_bytes())
+        .map_err(Error::Io)?;
+    Ok(Some((
+        SecretFile {
+            scope,
+            path: secrets_rel,
+        },
+        scope.dir.join("secrets").join(format!("{id}.env")),
+    )))
+}
+
+/// A Laravel Rust application on the backend network needs it to exist.
+fn require_backend_network(ctx: &Context<'_>, cancel: &CancellationToken) -> Result<(), Error> {
+    let exists = docker(
+        ctx,
+        &argv(&[
+            "network",
+            "inspect",
+            "--format",
+            "{{.Name}}",
+            BACKEND_NETWORK,
+        ]),
+        DOCKER_TIMEOUT,
+        cancel,
+    )?;
+    if !exited_ok(&exists) {
+        return Err(Error::Conflict(
+            "the managed stack's backend network does not exist",
+        ));
+    }
+    Ok(())
+}
+
 /// What a container of an application does. The application itself is the
 /// only one with a health check and a route; the others run the same release
 /// with a different fixed command.
@@ -1556,6 +1618,7 @@ fn rotate_previous(
 /// release as the application, replaced one by one with the old container kept
 /// aside until the deploy commits. A role the deploy does not ask for is
 /// stopped and removed, so a switched-off worker does not keep running.
+#[allow(clippy::too_many_arguments)]
 fn replace_companions(
     ctx: &Context<'_>,
     req: &DeployRequest,
@@ -1564,8 +1627,12 @@ fn replace_companions(
     env_file: Option<&Path>,
     progress: &mut Progress,
     cancel: &CancellationToken,
+    roles: &[Role],
 ) -> Result<(), Error> {
     for (role, wanted) in [(Role::Queue, req.queue), (Role::Schedule, req.schedule)] {
+        if !roles.contains(&role) {
+            continue;
+        }
         let name = role_container(&req.domain, role);
         let previous = format!("{name}-previous");
         docker_quiet(ctx, &argv(&["rm", "-f", &previous]));
@@ -1758,43 +1825,10 @@ fn deploy_steps(
 
     // 4. The new container. Secrets reach it through a root-only env file that
     //    is removed when the deploy ends (the guard), on every path.
-    let secrets_rel = rel(format!("secrets/{id}.env"));
-    let env_path = scope.dir.join("secrets").join(format!("{id}.env"));
-    let _secret_file = if req.secret_env.is_empty() {
-        None
-    } else {
-        let mut text = String::new();
-        for (name, value) in &req.secret_env {
-            text.push_str(&format!("{name}={value}\n"));
-        }
-        scope
-            .root
-            .write_atomic_private(&secrets_rel, text.as_bytes())
-            .map_err(Error::Io)?;
-        Some(SecretFile {
-            scope,
-            path: secrets_rel,
-        })
-    };
-    let env_file = _secret_file.is_some().then_some(env_path.as_path());
+    let secret_file = secret_env_file(scope, id, &req.secret_env)?;
+    let env_file = secret_file.as_ref().map(|(_, path)| path.as_path());
     if req.backend_network {
-        let exists = docker(
-            ctx,
-            &argv(&[
-                "network",
-                "inspect",
-                "--format",
-                "{{.Name}}",
-                BACKEND_NETWORK,
-            ]),
-            DOCKER_TIMEOUT,
-            cancel,
-        )?;
-        if !exited_ok(&exists) {
-            return Err(Error::Conflict(
-                "the managed stack's backend network does not exist",
-            ));
-        }
+        require_backend_network(ctx, cancel)?;
     }
 
     // 3b. The database migration runs in a one-shot container of the new
@@ -1887,7 +1921,16 @@ fn deploy_steps(
     progress.route_changed = Some(previous_route.clone());
     probe_through_ingress(ctx, domain)?;
     if req.adapter.is_rust() {
-        replace_companions(ctx, req, scope, &release_id, env_file, progress, cancel)?;
+        replace_companions(
+            ctx,
+            req,
+            scope,
+            &release_id,
+            env_file,
+            progress,
+            cancel,
+            &[Role::Queue, Role::Schedule],
+        )?;
     }
 
     // 6. Committed: the previous container and old releases go.
@@ -2108,6 +2151,106 @@ fn companion_state(ctx: &Context<'_>, domain: &Domain, role: Role) -> Option<Str
         Ok(None) => Some("absent".into()),
         Err(_) => None,
     }
+}
+
+/// Starts or stops the queue worker and the scheduler of the running release
+/// and nothing else: the application is not restarted and a container that
+/// already is as asked is left alone. The request is a deploy request that
+/// names the running release (`releaseId`), so the secrets come from the
+/// caller as at a deploy and the engine keeps none; a release that is not the
+/// running one is refused. Only Laravel Rust has these containers.
+pub fn set_companions(
+    ctx: &Context<'_>,
+    req: &DeployRequest,
+    cancel: &CancellationToken,
+) -> Result<CompanionsResult, Error> {
+    let DeploySource::Release(release) = req.source else {
+        return Err(Error::Project("name the running release (releaseId)"));
+    };
+    if !req.adapter.is_rust() {
+        return Err(Error::Project(
+            "only a Laravel Rust application has a queue worker and a scheduler",
+        ));
+    }
+    let scope = open_scope(ctx, &req.domain)?;
+    let value = transact(
+        &scope,
+        SET_COMPANIONS,
+        req.request_id,
+        req.idempotency_key.as_ref(),
+        || {
+            let mut progress = Progress::default();
+            match set_companions_steps(
+                ctx,
+                req,
+                &scope,
+                &release.to_string(),
+                &mut progress,
+                cancel,
+            ) {
+                Ok(result) => Ok(serde_json::to_value(&result).unwrap()),
+                Err(error) => {
+                    if rollback(ctx, req, &scope, &progress) {
+                        Err(error)
+                    } else {
+                        Err(Error::RollbackIncomplete(Box::new(error)))
+                    }
+                }
+            }
+        },
+    );
+    typed(value)
+}
+
+fn set_companions_steps(
+    ctx: &Context<'_>,
+    req: &DeployRequest,
+    scope: &Scope,
+    release: &str,
+    progress: &mut Progress,
+    cancel: &CancellationToken,
+) -> Result<CompanionsResult, Error> {
+    let container = node_ingress::container_name(&req.domain);
+    let app = inspect(ctx, &container)?.ok_or(Error::Project("the application is not deployed"))?;
+    if app.release != release {
+        return Err(Error::Conflict("another release is running"));
+    }
+    if app.status != "running" {
+        return Err(Error::Conflict("the application is not running"));
+    }
+    // Only a container that is not as asked is touched.
+    let mut roles = Vec::new();
+    for (role, wanted) in [(Role::Queue, req.queue), (Role::Schedule, req.schedule)] {
+        let state = companion_state(ctx, &req.domain, role);
+        let state = state.as_deref();
+        if (wanted && state != Some("running")) || (!wanted && state != Some("absent")) {
+            roles.push(role);
+        }
+    }
+    if !roles.is_empty() {
+        if req.backend_network {
+            require_backend_network(ctx, cancel)?;
+        }
+        let secret_file = secret_env_file(scope, req.request_id, &req.secret_env)?;
+        let env_file = secret_file.as_ref().map(|(_, path)| path.as_path());
+        replace_companions(ctx, req, scope, release, env_file, progress, cancel, &roles)?;
+        for role in roles {
+            docker_quiet(
+                ctx,
+                &argv(&[
+                    "rm",
+                    "-f",
+                    &format!("{}-previous", role_container(&req.domain, role)),
+                ]),
+            );
+        }
+    }
+    Ok(CompanionsResult {
+        domain: req.domain.to_string(),
+        queue: companion_state(ctx, &req.domain, Role::Queue),
+        schedule: companion_state(ctx, &req.domain, Role::Schedule),
+        changed_at_unix_secs: now_secs(),
+    })
 }
 
 pub fn restart(
@@ -3427,6 +3570,133 @@ exit 0"#,
             "the worker was switched off"
         );
         assert!(h.container(&format!("{}-schedule", name())).is_some());
+    }
+
+    fn companions_plan(release: &str, extra: &str) -> String {
+        format!(
+            r#"{{"domain":"{DOMAIN}","projectRoot":"{ROOT}","releaseId":"{release}","image":"{RUST_IMAGE}:{DIGEST}","uid":1000,"gid":1000,"adapter":"laravel-rust"{extra}}}"#
+        )
+    }
+
+    fn set_companions_for(
+        h: &Host,
+        release: &str,
+        extra: &str,
+        id: &str,
+    ) -> Result<CompanionsResult, Error> {
+        let request = DeployRequest::parse(&companions_plan(release, extra), id, None).unwrap();
+        h.run(|ctx| set_companions(ctx, &request, &CancellationToken::default()))
+    }
+
+    #[test]
+    fn a_worker_is_switched_on_and_off_without_touching_the_application() {
+        let h = host();
+        rust_artifact(&h, RUST_BUILD);
+        let release = rust_deploy(&h, r#","secretEnv":{"APP_KEY":"base64:s3cret"}"#, ID)
+            .unwrap()
+            .release_id
+            .to_string();
+        let before = h.calls().len();
+
+        let on = set_companions_for(
+            &h,
+            &release,
+            r#","queue":true,"secretEnv":{"APP_KEY":"base64:s3cret"}"#,
+            ID2,
+        )
+        .unwrap();
+        assert_eq!(on.queue.as_deref(), Some("running"));
+        assert_eq!(on.schedule.as_deref(), Some("absent"));
+        let calls: Vec<String> = h.calls().split_off(before);
+        let runs: Vec<&String> = calls.iter().filter(|c| c.starts_with("run ")).collect();
+        assert_eq!(runs.len(), 1, "{calls:?}");
+        assert!(runs[0].ends_with(" ./app queue:work"), "{}", runs[0]);
+        assert!(runs[0].contains("--env-file"), "the secrets come as a file");
+        assert!(
+            !runs[0].contains("s3cret"),
+            "the secret is never in argv: {}",
+            runs[0]
+        );
+        let app = name();
+        assert!(
+            !calls.iter().any(|c| c.contains(&format!(" {app}"))
+                && (c.starts_with("restart")
+                    || c.starts_with("stop")
+                    || c.starts_with("rm") && !c.contains("-previous"))),
+            "the application was not touched: {calls:?}"
+        );
+        assert!(h.container(&app).unwrap().starts_with("running|"));
+
+        // Asking for what already is does nothing.
+        let after_on = h.calls().len();
+        set_companions_for(&h, &release, r#","queue":true"#, ID3).unwrap();
+        assert!(
+            !h.calls()
+                .split_off(after_on)
+                .iter()
+                .any(|c| c.starts_with("run ") || c.starts_with("stop")),
+            "an unchanged worker is left alone"
+        );
+
+        let off =
+            set_companions_for(&h, &release, "", "123e4567-e89b-12d3-a456-426614174003").unwrap();
+        assert_eq!(off.queue.as_deref(), Some("absent"));
+        assert!(h.container(&format!("{app}-queue")).is_none());
+    }
+
+    #[test]
+    fn a_worker_is_only_changed_for_the_running_release_of_a_rust_application() {
+        let h = host();
+        rust_artifact(&h, RUST_BUILD);
+        // Nothing is deployed.
+        let other = "123e4567-e89b-12d3-a456-4266141740cc";
+        assert!(
+            set_companions_for(&h, other, r#","queue":true"#, ID)
+                .unwrap_err()
+                .protocol()
+                .1
+                .contains("not deployed")
+        );
+        rust_deploy(&h, "", ID2).unwrap();
+        let error = set_companions_for(&h, other, r#","queue":true"#, ID3).unwrap_err();
+        assert_eq!(error.protocol().0, ErrorCode::Conflict);
+        assert!(h.container(&format!("{}-queue", name())).is_none());
+
+        // The request must name a release and the Rust adapter.
+        assert!(
+            DeployRequest::parse(&rust_plan(r#","queue":true"#), ID, None)
+                .map(|request| h.run(|ctx| set_companions(
+                    ctx,
+                    &request,
+                    &CancellationToken::default()
+                )))
+                .unwrap()
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn a_worker_that_does_not_start_leaves_nothing_behind_and_the_application_running() {
+        let h = host();
+        rust_artifact(&h, RUST_BUILD);
+        let release = rust_deploy(&h, r#","schedule":true"#, ID)
+            .unwrap()
+            .release_id
+            .to_string();
+        h.mark("fail-queue");
+        let error =
+            set_companions_for(&h, &release, r#","queue":true,"schedule":true"#, ID2).unwrap_err();
+        assert_eq!(error.protocol().0, ErrorCode::SubprocessFailed);
+        assert!(error.protocol().1.contains("queue worker"));
+        let app = name();
+        assert!(h.container(&format!("{app}-queue")).is_none());
+        assert!(
+            h.container(&format!("{app}-schedule"))
+                .unwrap()
+                .starts_with("running|"),
+            "the scheduler that was already right is untouched"
+        );
+        assert!(h.container(&app).unwrap().starts_with("running|"));
     }
 
     #[test]

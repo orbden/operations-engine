@@ -160,6 +160,7 @@ fn capabilities_describe_only_implemented_operations() {
             "cms.safeMode",
             "node.build",
             "node.deployApp",
+            "node.setCompanions",
             "node.appStatus",
             "node.restartApp",
             "node.removeApp",

@@ -223,6 +223,7 @@ pub const OPERATIONS: &[&str] = &[
     "cms.safeMode",
     "node.build",
     "node.deployApp",
+    "node.setCompanions",
     "node.appStatus",
     "node.restartApp",
     "node.removeApp",
