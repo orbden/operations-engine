@@ -1740,6 +1740,14 @@ operations:
   never followed. A cache that cannot be prepared is skipped (the build runs in
   the staging copy as before, and the log says `unavailable`). It stays after
   `node.removeApp`; a build with another project root has its own.
+- `node.clearBuildCache` (`ops-engine node clear-build-cache --request-file F
+  --request-id U [--idempotency-key K]`, request `{projectRoot}`, unknown fields
+  rejected; the key is accepted and not needed) removes the
+  project's build caches (Go and Rust) whole: `{cleared, bytes}` (`cleared` is
+  `false` when there was none; `bytes` is `null` when it was too large or odd to
+  measure). Refused with `conflict` while a build of the same project runs.
+  Artifacts, logs and staging copies are not touched; the next build starts with
+  an empty cache. Advertised as `node.clearBuildCache`.
 - `node.deployApp` with `adapter: "compiled"` runs the artifact as `./app` with
   the Laravel Rust container settings (read-only, no capabilities, its own
   network, the same stop grace, the retry of a connection that could not be made)

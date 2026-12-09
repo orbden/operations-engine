@@ -166,6 +166,36 @@ pub fn prepare(
     })
 }
 
+/// What clearing a project's cache found and did.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Cleared {
+    /// There was a cache to remove.
+    pub cleared: bool,
+    /// What it held in bytes; `null` when it was too large or too odd to
+    /// measure (it is removed all the same).
+    pub bytes: Option<u64>,
+}
+
+/// Removes every cache of the project whose build scope is `scope`, whole. A
+/// scope without one is not an error: nothing was cached. Links inside are
+/// removed, never followed.
+pub fn clear(scope: &ManagedRoot) -> io::Result<Cleared> {
+    let Ok(dir) = scope.open_managed_dir(&rel("cache")) else {
+        return Ok(Cleared {
+            cleared: false,
+            bytes: Some(0),
+        });
+    };
+    let bytes = tree_bytes(&dir).ok();
+    drop(dir);
+    scope.remove_dir_all(&rel("cache"))?;
+    Ok(Cleared {
+        cleared: true,
+        bytes,
+    })
+}
+
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
@@ -286,5 +316,47 @@ mod tests {
         fs::create_dir(&odd).unwrap();
         let root = ManagedRoot::open(&TrustedRoot::parse(&odd).unwrap()).unwrap();
         assert!(prepare(&root, &odd, "go", "k", None).is_err());
+    }
+
+    #[test]
+    fn clearing_removes_every_kind_and_the_next_build_starts_fresh() {
+        let s = scope();
+        let go = prepare_go(&s, "k");
+        fs::write(go.host_path.join("entry"), vec![0u8; 2 << 20]).unwrap();
+        let rust = prepare(&s.root, &s.path, "rust", "k", None).unwrap();
+        fs::write(rust.host_path.join("entry"), "x").unwrap();
+
+        let cleared = clear(&s.root).unwrap();
+        assert!(cleared.cleared);
+        assert_eq!(cleared.bytes.map(|b| b >> 20), Some(2));
+        assert!(!s.path.join("cache").exists());
+        assert_eq!(prepare_go(&s, "k").note, "fresh");
+    }
+
+    #[test]
+    fn clearing_a_project_without_a_cache_is_not_an_error() {
+        let s = scope();
+        let cleared = clear(&s.root).unwrap();
+        assert_eq!(
+            cleared,
+            Cleared {
+                cleared: false,
+                bytes: Some(0)
+            }
+        );
+        assert_eq!(clear(&s.root).unwrap(), cleared, "and it repeats");
+    }
+
+    #[test]
+    fn clearing_removes_links_but_never_what_they_point_at() {
+        let s = scope();
+        let outside = s._dir.path().join("outside");
+        fs::create_dir(&outside).unwrap();
+        fs::write(outside.join("secret"), "x").unwrap();
+        let go = prepare_go(&s, "k");
+        std::os::unix::fs::symlink(&outside, go.host_path.join("to-dir")).unwrap();
+        clear(&s.root).unwrap();
+        assert!(outside.join("secret").is_file());
+        assert!(!s.path.join("cache").exists());
     }
 }

@@ -783,6 +783,17 @@ pub enum NodeCommand {
         #[arg(long = "idempotency-key")]
         idempotency_key: Option<String>,
     },
+    /// Remove the Go and Rust build caches of one project. Refused while a
+    /// build of the same project runs.
+    ClearBuildCache {
+        #[arg(long = "request-file")]
+        request_file: PathBuf,
+        #[arg(long = "request-id")]
+        request_id: String,
+        /// Accepted like every node command; clearing is idempotent by nature.
+        #[arg(long = "idempotency-key")]
+        idempotency_key: Option<String>,
+    },
     /// Read the state of a domain's Node application container.
     AppStatus {
         #[arg(long = "domain")]
@@ -832,6 +843,7 @@ impl NodeCommand {
             Self::Build { .. } => "node.build",
             Self::DeployApp { .. } => "node.deployApp",
             Self::SetCompanions { .. } => "node.setCompanions",
+            Self::ClearBuildCache { .. } => "node.clearBuildCache",
             Self::AppStatus { .. } => "node.appStatus",
             Self::RestartApp { .. } => "node.restartApp",
             Self::RemoveApp { .. } => "node.removeApp",

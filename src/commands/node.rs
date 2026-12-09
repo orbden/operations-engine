@@ -19,6 +19,11 @@ pub fn run(command: NodeCommand) -> Result<Response, ResponseBuildError> {
             request_id,
             idempotency_key,
         } => deploy_app(&request_file, &request_id, idempotency_key.as_deref()),
+        NodeCommand::ClearBuildCache {
+            request_file,
+            request_id,
+            ..
+        } => clear_build_cache(&request_file, &request_id),
         NodeCommand::SetCompanions {
             request_file,
             request_id,
@@ -145,6 +150,65 @@ fn build(
             operation,
             ErrorCode::UnsupportedPlatform,
             "node.build requires a Unix host",
+        ))
+    }
+}
+
+fn clear_build_cache(
+    path: &std::path::Path,
+    request_id: &str,
+) -> Result<Response, ResponseBuildError> {
+    let operation = node_build::CLEAR_CACHE;
+    #[cfg(unix)]
+    {
+        use crate::filesystem::ManagedRoot;
+        let fail = |code, message: &str| Ok(Response::failure(operation, code, message));
+        let Ok(config) = crate::config::EngineConfig::load_root_owned(std::path::Path::new(
+            "/etc/operations-engine/config.json",
+        )) else {
+            return fail(
+                ErrorCode::Internal,
+                crate::commands::CONFIG_UNAVAILABLE_MESSAGE,
+            );
+        };
+        let Ok(json) = read_root_owned_content_file(path) else {
+            return fail(
+                ErrorCode::InvalidInput,
+                "request-file must be a root-owned regular file",
+            );
+        };
+        let request = match node_build::ClearRequest::parse(&json, request_id) {
+            Ok(v) => v,
+            Err(error) => return fail(ErrorCode::InvalidInput, request_error_message(error)),
+        };
+        if !config
+            .content_roots
+            .iter()
+            .any(|root| request.root().starts_with(root.as_path()))
+        {
+            return fail(
+                ErrorCode::InvalidInput,
+                "project root is outside configured content roots",
+            );
+        }
+        let Ok(state) = ManagedRoot::open(&config.state_root) else {
+            return fail(ErrorCode::Internal, "engine state root is unavailable");
+        };
+        match node_build::clear_cache(&state, &request) {
+            Ok(cleared) => Response::success(operation, cleared),
+            Err(error) => {
+                let (code, message) = error.protocol();
+                Ok(Response::failure(operation, code, &message))
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (path, request_id);
+        Ok(Response::failure(
+            operation,
+            ErrorCode::UnsupportedPlatform,
+            "node.clearBuildCache requires a Unix host",
         ))
     }
 }
