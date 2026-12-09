@@ -80,6 +80,7 @@ pub mod mutation;
 pub mod nextcloud_update;
 pub mod node_app;
 pub mod node_build;
+pub mod node_build_cache;
 pub mod node_ingress;
 pub(crate) mod node_pm;
 pub mod operation_status;

@@ -627,6 +627,8 @@ struct RunSpec<'a> {
     image: &'a ImageReference,
     memory_mb: u32,
     timeout: Duration,
+    /// The project's build cache, mounted read-write at `/cache`.
+    cache: Option<&'a Path>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -652,6 +654,18 @@ fn run_container(
         source,
         spec.image.as_str(),
     );
+    // The cache mount goes before the image, which `docker run` takes last
+    // before the command.
+    if let Some(cache) = spec.cache.and_then(Path::to_str) {
+        let image_at = args.len() - 1;
+        args.splice(
+            image_at..image_at,
+            [
+                "--mount".to_owned(),
+                format!("type=bind,source={cache},target=/cache"),
+            ],
+        );
+    }
     args.extend(argv.iter().map(|arg| (*arg).to_owned()));
     let output = process::run(
         &ProcessRequest::new(ctx.docker_program).args(args),
@@ -858,6 +872,7 @@ fn build_rust(
                     image,
                     memory_mb: limits.memory_mb,
                     timeout: Duration::from_secs(limits.timeout_secs),
+                    cache: None,
                 },
                 &work_dir,
                 &phase.replace(' ', "-"),
@@ -880,6 +895,11 @@ fn build_rust(
     // No shell: `env` sets the variables, the job count is a number and the
     // binary name passed the Cargo-name check (never starts with `-`).
     let jobs = format!("CARGO_BUILD_JOBS={}", limits.jobs);
+    let cache = compiled_cache(req, scope, scope_dir, "rust", log);
+    let (cargo_home, target_dir) = match cache {
+        Some(_) => ("CARGO_HOME=/cache/cargo", "CARGO_TARGET_DIR=/cache/target"),
+        None => ("CARGO_HOME=/work/.cargo", "CARGO_TARGET_DIR=/work/target"),
+    };
     let output = run_container(
         ctx,
         req,
@@ -887,13 +907,14 @@ fn build_rust(
             image: &req.image,
             memory_mb: limits.memory_mb,
             timeout: Duration::from_secs(limits.timeout_secs),
+            cache: cache.as_ref().map(|cache| cache.host_path.as_path()),
         },
         &work_dir,
         "cargo-build",
         &[
             "env",
-            "CARGO_HOME=/work/.cargo",
-            "CARGO_TARGET_DIR=/work/target",
+            cargo_home,
+            target_dir,
             &jobs,
             "CARGO_TERM_COLOR=never",
             "CARGO_INCREMENTAL=0",
@@ -914,7 +935,13 @@ fn build_rust(
         });
     }
 
-    let release = open_output(&work, &["target".to_owned(), "release".to_owned()])?;
+    // The binary is where Cargo wrote it: the project's cache, else the staging copy.
+    let release = match cache {
+        Some(_) => scope
+            .open_managed_dir(&rel("cache/rust/target/release"))
+            .map_err(|_| Error::Project("the build produced no output directory"))?,
+        None => open_output(&work, &["target".to_owned(), "release".to_owned()])?,
+    };
     package_compiled(scope, &work, id, &release, binary)
 }
 
@@ -969,6 +996,36 @@ fn package_compiled(
     })
 }
 
+/// The project's own build cache for a compiled build, logged. `None` when it
+/// cannot be prepared: the build then runs as it did before, in the staging
+/// copy (a missing cache is slower, never wrong).
+fn compiled_cache(
+    req: &Request,
+    scope: &ManagedRoot,
+    scope_dir: &Path,
+    name: &'static str,
+    log: &mut String,
+) -> Option<crate::node_build_cache::BuildCache> {
+    match crate::node_build_cache::prepare(
+        scope,
+        scope_dir,
+        name,
+        req.image.as_str(),
+        staging_owner(req),
+    ) {
+        Ok(cache) => {
+            log.push_str(&format!("== cache ==\n{name}: {}\n\n", cache.note));
+            Some(cache)
+        }
+        Err(_) => {
+            log.push_str(&format!(
+                "== cache ==\n{name}: unavailable, building without it\n\n"
+            ));
+            None
+        }
+    }
+}
+
 /// A Go module: `go build` of one package with limits taken from this server.
 /// No shell: `env` sets the variables, the package passed the path check
 /// (never starts with `-`).
@@ -1004,6 +1061,11 @@ fn build_go(
         return Err(Error::Cancelled);
     }
     let procs = format!("GOMAXPROCS={}", limits.jobs);
+    let cache = compiled_cache(req, scope, scope_dir, "go", log);
+    let (build_cache, module_cache) = match cache {
+        Some(_) => ("GOCACHE=/cache/go-build", "GOMODCACHE=/cache/go-mod"),
+        None => ("GOCACHE=/work/.gocache", "GOMODCACHE=/work/.gomodcache"),
+    };
     let output = run_container(
         ctx,
         req,
@@ -1011,13 +1073,14 @@ fn build_go(
             image: &req.image,
             memory_mb: limits.memory_mb,
             timeout: Duration::from_secs(limits.timeout_secs),
+            cache: cache.as_ref().map(|cache| cache.host_path.as_path()),
         },
         &work_dir,
         "go-build",
         &[
             "env",
-            "GOCACHE=/work/.gocache",
-            "GOMODCACHE=/work/.gomodcache",
+            build_cache,
+            module_cache,
             "GOFLAGS=-mod=readonly",
             "GOTOOLCHAIN=local",
             "CGO_ENABLED=0",
@@ -1075,6 +1138,7 @@ fn build(
                 image: &req.image,
                 memory_mb: req.memory_mb,
                 timeout: req.timeout,
+                cache: None,
             },
             &work_dir,
             &phase.replace(' ', "-"),
@@ -1359,7 +1423,8 @@ mod tests {
             format!(
                 r#"#!/bin/sh
 printf '%s\n' "$*" >> '{log}'
-src=$(printf '%s' "$*" | sed -n 's/.*source=\([^,]*\),.*/\1/p')
+src=$(printf '%s' "$*" | sed -n 's/.*source=\([^,]*\),target=\/work .*/\1/p')
+cache=$(printf '%s' "$*" | sed -n 's/.*source=\([^,]*\),target=\/cache .*/\1/p')
 case "$*" in
   "rm -f"*) exit 0 ;;
   *" npm ci"*|*" corepack pnpm install"*|*" yarn install"*) [ -n "$src" ] && ls -A "$src" > '{listing}'; case "{fail}" in ci) echo "ci boom"; exit 1;; esac ;;
@@ -1867,7 +1932,8 @@ exit 0
             format!(
                 r#"#!/bin/sh
 printf '%s\n' "$*" >> '{log}'
-src=$(printf '%s' "$*" | sed -n 's/.*source=\([^,]*\),.*/\1/p')
+src=$(printf '%s' "$*" | sed -n 's/.*source=\([^,]*\),target=\/work .*/\1/p')
+cache=$(printf '%s' "$*" | sed -n 's/.*source=\([^,]*\),target=\/cache .*/\1/p')
 case "$*" in
   "rm -f"*) exit 0 ;;
   *" npm ci"*) ls -A "$src" > '{listing}' ;;
@@ -1875,7 +1941,8 @@ case "$*" in
   *"cargo build"*)
     case "{fail}" in cargo) echo "cargo boom"; exit 1;; esac
     ls -A "$src" > '{listing}'
-    mkdir -p "$src/target/release" && printf 'ELF' > "$src/target/release/myapp" && chmod 755 "$src/target/release/myapp" ;;
+    out=${{cache:-$src}}
+    mkdir -p "$out/target/release" && printf 'ELF' > "$out/target/release/myapp" && chmod 755 "$out/target/release/myapp" ;;
 esac
 exit 0
 "#,
@@ -1908,6 +1975,15 @@ exit 0
         extra: &str,
         host: fn(&Path) -> Result<crate::rust_limits::HostFacts, crate::rust_limits::Refusal>,
     ) -> Result<BuildResult, Error> {
+        run_rust_as(f, extra, ID, host)
+    }
+
+    fn run_rust_as(
+        f: &Fixture,
+        extra: &str,
+        id: &str,
+        host: fn(&Path) -> Result<crate::rust_limits::HostFacts, crate::rust_limits::Refusal>,
+    ) -> Result<BuildResult, Error> {
         let state = managed(&f.state);
         let ctx = Context {
             engine_state: &state,
@@ -1915,7 +1991,7 @@ exit 0
             docker_program: &f.docker,
             host_facts: host,
         };
-        let request = Request::parse(&rust_plan(&f.project, extra), ID, None).unwrap();
+        let request = Request::parse(&rust_plan(&f.project, extra), id, None).unwrap();
         execute(&ctx, &request, &CancellationToken::default())
     }
 
@@ -2023,7 +2099,8 @@ exit 0
             "--memory 6964m",
             "--memory-swap 6964m",
             "rust:1-slim-bookworm@sha256:",
-            "env CARGO_HOME=/work/.cargo CARGO_TARGET_DIR=/work/target CARGO_BUILD_JOBS=6",
+            "env CARGO_HOME=/cache/cargo CARGO_TARGET_DIR=/cache/target CARGO_BUILD_JOBS=6",
+            "target=/cache docker.io/library/rust:1-slim-bookworm@sha256:",
             "cargo build --release --locked --bin myapp",
         ] {
             assert!(call.contains(flag), "{flag} missing in {call}");
@@ -2199,18 +2276,21 @@ exit 0
             format!(
                 r#"#!/bin/sh
 printf '%s\n' "$*" >> '{log}'
-src=$(printf '%s' "$*" | sed -n 's/.*source=\([^,]*\),.*/\1/p')
+src=$(printf '%s' "$*" | sed -n 's/.*source=\([^,]*\),target=\/work .*/\1/p')
+cache=$(printf '%s' "$*" | sed -n 's/.*source=\([^,]*\),target=\/cache .*/\1/p')
 case "$*" in
   "rm -f"*) exit 0 ;;
   *"go build"*)
     case "{fail}" in go) echo "go boom"; exit 1;; esac
     ls -A "$src" > '{listing}'
+    if [ -n "$cache" ]; then ls -A "$cache" > '{cache_listing}'; mkdir -p "$cache/go-build" && echo built > "$cache/go-build/entry"; fi
     mkdir -p "$src/.out" && printf 'ELF' > "$src/.out/app" && chmod 755 "$src/.out/app" ;;
 esac
 exit 0
 "#,
                 log = dir.path().join("calls.log").display(),
                 listing = dir.path().join("staged-go.ls").display(),
+                cache_listing = dir.path().join("cache-go.ls").display(),
                 fail = fail,
             ),
         )
@@ -2230,6 +2310,15 @@ exit 0
         extra: &str,
         host: fn(&Path) -> Result<crate::rust_limits::HostFacts, crate::rust_limits::Refusal>,
     ) -> Result<BuildResult, Error> {
+        run_go_as(f, extra, ID, host)
+    }
+
+    fn run_go_as(
+        f: &Fixture,
+        extra: &str,
+        id: &str,
+        host: fn(&Path) -> Result<crate::rust_limits::HostFacts, crate::rust_limits::Refusal>,
+    ) -> Result<BuildResult, Error> {
         let state = managed(&f.state);
         let ctx = Context {
             engine_state: &state,
@@ -2237,7 +2326,7 @@ exit 0
             docker_program: &f.docker,
             host_facts: host,
         };
-        let request = Request::parse(&go_plan(&f.project, extra), ID, None).unwrap();
+        let request = Request::parse(&go_plan(&f.project, extra), id, None).unwrap();
         execute(&ctx, &request, &CancellationToken::default())
     }
 
@@ -2305,7 +2394,7 @@ exit 0
             "--read-only",
             "--memory 6964m",
             "golang:1-bookworm@sha256:",
-            "env GOCACHE=/work/.gocache GOMODCACHE=/work/.gomodcache GOFLAGS=-mod=readonly GOTOOLCHAIN=local CGO_ENABLED=0 GOMAXPROCS=6",
+            "env GOCACHE=/cache/go-build GOMODCACHE=/cache/go-mod GOFLAGS=-mod=readonly GOTOOLCHAIN=local CGO_ENABLED=0 GOMAXPROCS=6",
             "go build -trimpath -o /work/.out/app ./cmd/web",
         ] {
             assert!(call.contains(flag), "{flag} missing in {call}");
@@ -2355,5 +2444,131 @@ exit 0
             "{:?}",
             error.protocol()
         );
+    }
+
+    // ── The project's build cache ────────────────────────────────────────
+
+    fn log_of(f: &Fixture, id: &str) -> String {
+        let scope = f
+            .state
+            .join("node-build")
+            .read_dir()
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        fs::read_to_string(scope.join("logs").join(format!("{id}.log"))).unwrap()
+    }
+
+    #[test]
+    fn a_go_build_reuses_what_the_projects_earlier_build_cached() {
+        let f = go_fixture("");
+        run_go_as(&f, "", ID, roomy_host).unwrap();
+        assert!(log_of(&f, ID).contains("go: fresh"), "{}", log_of(&f, ID));
+        let first = fs::read_to_string(f.dir.path().join("cache-go.ls")).unwrap();
+        assert_eq!(
+            first.trim(),
+            "",
+            "the first build starts with an empty cache"
+        );
+
+        run_go_as(&f, "", ID2, roomy_host).unwrap();
+        assert!(
+            log_of(&f, ID2).contains("go: reused"),
+            "{}",
+            log_of(&f, ID2)
+        );
+        let second = fs::read_to_string(f.dir.path().join("cache-go.ls")).unwrap();
+        assert!(second.lines().any(|name| name == "go-build"), "{second:?}");
+
+        // Both calls mounted the cache; the staging copy holds none of it.
+        let recorded = calls(f.dir.path());
+        assert_eq!(recorded.len(), 2, "{recorded:?}");
+        for call in &recorded {
+            assert!(call.contains(",target=/cache "), "{call}");
+            assert!(
+                call.contains("GOCACHE=/cache/go-build GOMODCACHE=/cache/go-mod"),
+                "{call}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_new_toolchain_image_gives_the_next_go_build_an_empty_cache() {
+        let f = go_fixture("");
+        run_go_as(&f, "", ID, roomy_host).unwrap();
+        // The same project built with another digest of the image.
+        let other = "1111111111111111111111111111111111111111111111111111111111111111";
+        let state = managed(&f.state);
+        let ctx = Context {
+            engine_state: &state,
+            state_path: &f.state,
+            docker_program: &f.docker,
+            host_facts: roomy_host,
+        };
+        let plan = go_plan(&f.project, "").replace(DIGEST, other);
+        let request = Request::parse(&plan, ID2, None).unwrap();
+        execute(&ctx, &request, &CancellationToken::default()).unwrap();
+        assert!(
+            log_of(&f, ID2).contains("reset: the toolchain image changed"),
+            "{}",
+            log_of(&f, ID2)
+        );
+        let listing = fs::read_to_string(f.dir.path().join("cache-go.ls")).unwrap();
+        assert_eq!(listing.trim(), "", "nothing of the old toolchain is reused");
+    }
+
+    #[test]
+    fn two_projects_never_share_a_cache() {
+        let a = go_fixture("");
+        run_go_as(&a, "", ID, roomy_host).unwrap();
+        let b = go_fixture("");
+        run_go_as(&b, "", ID, roomy_host).unwrap();
+        // The second project's very first build sees an empty cache even
+        // though the first project has one.
+        let listing = fs::read_to_string(b.dir.path().join("cache-go.ls")).unwrap();
+        assert_eq!(listing.trim(), "");
+        assert!(log_of(&b, ID).contains("go: fresh"));
+    }
+
+    #[test]
+    fn a_rust_build_takes_its_binary_from_the_cache_and_keeps_target_out_of_the_staging_copy() {
+        let f = rust_fixture("", false);
+        let result = run_rust_as(&f, "", ID, roomy_host).unwrap();
+        assert_eq!(
+            fs::read(Path::new(&result.artifact_path).join("app")).unwrap(),
+            b"ELF"
+        );
+        assert!(log_of(&f, ID).contains("rust: fresh"));
+        let scope = f
+            .state
+            .join("node-build")
+            .read_dir()
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        assert!(
+            scope.join("cache/rust/target/release/myapp").is_file(),
+            "the compiled output stays for the next build"
+        );
+        // A second build reuses it (and is a new build, not a replay).
+        run_rust_as(&f, "", ID2, roomy_host).unwrap();
+        assert!(
+            log_of(&f, ID2).contains("rust: reused"),
+            "{}",
+            log_of(&f, ID2)
+        );
+    }
+
+    #[test]
+    fn a_node_build_has_no_cache_mount() {
+        let f = fixture("");
+        run(&f, "", ID, None).unwrap();
+        for call in calls(f.dir.path()) {
+            assert!(!call.contains("target=/cache"), "{call}");
+        }
     }
 }
