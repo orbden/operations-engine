@@ -225,6 +225,7 @@ pub const OPERATIONS: &[&str] = &[
     "node.deployApp",
     "node.setCompanions",
     "node.compiledApp",
+    "node.clearBuildCache",
     "node.appStatus",
     "node.restartApp",
     "node.removeApp",

@@ -162,6 +162,7 @@ fn capabilities_describe_only_implemented_operations() {
             "node.deployApp",
             "node.setCompanions",
             "node.compiledApp",
+            "node.clearBuildCache",
             "node.appStatus",
             "node.restartApp",
             "node.removeApp",

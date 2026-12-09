@@ -1223,6 +1223,62 @@ fn prune(scope: &ManagedRoot, dir: &str, keep: usize, directories: bool) {
     }
 }
 
+/// `node.clearBuildCache`: the project whose caches are removed.
+pub const CLEAR_CACHE: &str = "node.clearBuildCache";
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ClearPlan {
+    project_root: String,
+}
+
+#[derive(Debug)]
+pub struct ClearRequest {
+    project_root: PathBuf,
+    pub request_id: RequestId,
+}
+
+impl ClearRequest {
+    pub fn parse(json: &str, request_id: &str) -> Result<Self, RequestError> {
+        let plan: ClearPlan = serde_json::from_str(json).map_err(|_| RequestError::InvalidJson)?;
+        let project_root = PathBuf::from(&plan.project_root);
+        if plan.project_root.len() > 4096
+            || plan.project_root.chars().any(char::is_control)
+            || TrustedRoot::parse(&project_root).is_err()
+        {
+            return Err(RequestError::InvalidRoot);
+        }
+        Ok(Self {
+            project_root,
+            request_id: RequestId::parse(request_id).map_err(|_| RequestError::InvalidRequestId)?,
+        })
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.project_root
+    }
+}
+
+/// Removes the project's build caches (Go, Rust). Refused with `ResourceBusy`
+/// while a build of the same project runs: it holds the project's lock, and a
+/// cache is never pulled out from under it. Artifacts, logs and the staging
+/// area are not touched; only what a build may rebuild.
+pub fn clear_cache(
+    engine_state: &ManagedRoot,
+    req: &ClearRequest,
+) -> Result<crate::node_build_cache::Cleared, Error> {
+    let _lock = resource_lock::acquire(engine_state, &req.project_root, req.request_id)
+        .map_err(|_| Error::ResourceBusy)?;
+    let hash = resource_lock::canonical_hash(&req.project_root);
+    let Ok(scope) = engine_state.open_managed_dir(&rel(format!("node-build/{hash}"))) else {
+        return Ok(crate::node_build_cache::Cleared {
+            cleared: false,
+            bytes: Some(0),
+        });
+    };
+    crate::node_build_cache::clear(&scope).map_err(Error::Io)
+}
+
 pub fn execute(
     ctx: &Context<'_>,
     req: &Request,
@@ -2570,5 +2626,71 @@ exit 0
         for call in calls(f.dir.path()) {
             assert!(!call.contains("target=/cache"), "{call}");
         }
+    }
+
+    #[test]
+    fn a_clear_request_names_one_project_and_nothing_else() {
+        let ok = |json: &str| ClearRequest::parse(json, ID);
+        assert!(ok(r#"{"projectRoot":"/var/www/site"}"#).is_ok());
+        for json in [
+            "",
+            "{}",
+            r#"{"projectRoot":"relative"}"#,
+            r#"{"projectRoot":"/var/www/../etc"}"#,
+            r#"{"projectRoot":"/var/www/site","extra":1}"#,
+            r#"{"projectRoot":"/var/www/si\nte"}"#,
+        ] {
+            assert!(ok(json).is_err(), "{json}");
+        }
+        assert_eq!(
+            ClearRequest::parse(r#"{"projectRoot":"/var/www/site"}"#, "x").unwrap_err(),
+            RequestError::InvalidRequestId
+        );
+    }
+
+    #[test]
+    fn clearing_the_cache_of_a_project_leaves_its_artifacts_and_the_next_build_is_fresh() {
+        let f = go_fixture("");
+        let built = run_go_as(&f, "", ID, roomy_host).unwrap();
+        let state = managed(&f.state);
+        let request = ClearRequest::parse(
+            &format!(r#"{{"projectRoot":"{}"}}"#, f.project.display()),
+            ID2,
+        )
+        .unwrap();
+        let cleared = clear_cache(&state, &request).unwrap();
+        assert!(cleared.cleared);
+        assert!(Path::new(&built.artifact_path).join("app").is_file());
+        // A second clear has nothing to remove and says so.
+        let again = clear_cache(&state, &request).unwrap();
+        assert!(!again.cleared);
+        // The next build starts from nothing.
+        run_go_as(&f, "", "123e4567-e89b-12d3-a456-426614174002", roomy_host).unwrap();
+        let log = log_of(&f, "123e4567-e89b-12d3-a456-426614174002");
+        assert!(log.contains("go: fresh"), "{log}");
+    }
+
+    #[test]
+    fn a_project_that_never_built_has_nothing_to_clear_and_a_running_build_blocks_it() {
+        let f = go_fixture("");
+        let state = managed(&f.state);
+        let request = ClearRequest::parse(
+            &format!(r#"{{"projectRoot":"{}"}}"#, f.project.display()),
+            ID2,
+        )
+        .unwrap();
+        assert!(!clear_cache(&state, &request).unwrap().cleared);
+
+        // The project's lock is held, as it is during a build.
+        let _held = resource_lock::acquire(
+            &state,
+            &f.project,
+            RequestId::parse("123e4567-e89b-12d3-a456-426614174003").unwrap(),
+        )
+        .unwrap();
+        assert!(matches!(
+            clear_cache(&state, &request),
+            Err(Error::ResourceBusy)
+        ));
     }
 }
