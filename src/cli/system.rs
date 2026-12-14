@@ -238,13 +238,15 @@ pub enum SystemCommand {
     UpdatesStatus,
     /// Tighten the SSH daemon with one drop-in file
     /// (`/etc/ssh/sshd_config.d/00-orbden-hardening.conf`): no password login
-    /// and/or root login with a key only. No flag removes the drop-in. The
+    /// and/or root login with a key only. Both `false` removes the drop-in. The
     /// daemon must accept the file and report the settings as in force before
     /// the service is reloaded; any failure puts the previous file back.
     SetSshdHardening {
-        #[arg(long = "no-passwords")]
+        /// `true` or `false`; the value is always given, like every other
+        /// argument the panel sends.
+        #[arg(long = "no-passwords", action = clap::ArgAction::Set)]
         no_passwords: bool,
-        #[arg(long = "root-keys-only")]
+        #[arg(long = "root-keys-only", action = clap::ArgAction::Set)]
         root_keys_only: bool,
         #[arg(long = "request-id")]
         request_id: String,
@@ -394,5 +396,28 @@ impl OperationCommand {
             Self::List { .. } => "operation.list",
             Self::Incomplete => "operation.incomplete",
         }
+    }
+}
+
+#[cfg(test)]
+mod set_sshd_hardening_tests {
+    use crate::cli::Cli;
+    use clap::Parser as _;
+
+    fn parse(args: &[&str]) -> Result<Cli, clap::Error> {
+        let mut argv = vec!["ops-engine", "system", "set-sshd-hardening"];
+        argv.extend_from_slice(args);
+        argv.extend_from_slice(&["--request-id", "123e4567-e89b-12d3-a456-426614174000"]);
+        Cli::try_parse_from(argv)
+    }
+
+    #[test]
+    fn the_flags_take_an_explicit_true_or_false() {
+        assert!(parse(&["--no-passwords", "true", "--root-keys-only", "false"]).is_ok());
+        assert!(parse(&["--no-passwords", "false", "--root-keys-only", "false"]).is_ok());
+        // A bare flag, a missing flag and a non-boolean value are refused.
+        assert!(parse(&["--no-passwords", "--root-keys-only", "false"]).is_err());
+        assert!(parse(&["--no-passwords", "true"]).is_err());
+        assert!(parse(&["--no-passwords", "yes", "--root-keys-only", "false"]).is_err());
     }
 }
