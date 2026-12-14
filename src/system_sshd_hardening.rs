@@ -300,7 +300,13 @@ pub(crate) fn parse_effective(output: &str) -> Effective {
             "kbdinteractiveauthentication" => {
                 effective.keyboard_interactive_authentication = yes_no
             }
-            "permitrootlogin" => effective.permit_root_login = Some(value.to_string()),
+            // OpenSSH before 10 prints the old name of the same setting.
+            "permitrootlogin" => {
+                effective.permit_root_login = Some(match value {
+                    "without-password" => "prohibit-password".to_string(),
+                    other => other.to_string(),
+                })
+            }
             _ => {}
         }
     }
