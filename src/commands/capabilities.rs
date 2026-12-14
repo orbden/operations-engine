@@ -316,6 +316,7 @@ pub const OPERATIONS: &[&str] = &[
     "site.recoverContent",
     "site.migrateRuntime",
     "system.service",
+    "system.setSshdHardening",
     "compose.action",
     "compose.remove",
     "site.changeLog.append",

@@ -149,6 +149,7 @@ pub mod system_netdata;
 pub mod system_service;
 #[cfg(target_os = "linux")]
 pub mod system_signal;
+pub mod system_sshd_hardening;
 pub mod system_start_docker;
 #[cfg(unix)]
 pub mod system_swap;

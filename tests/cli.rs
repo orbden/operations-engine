@@ -253,6 +253,7 @@ fn capabilities_describe_only_implemented_operations() {
             "site.recoverContent",
             "site.migrateRuntime",
             "system.service",
+            "system.setSshdHardening",
             "compose.action",
             "compose.remove",
             "site.changeLog.append",
