@@ -35,6 +35,11 @@ pull request. Checks are not run in GitHub Actions.
 - Validate all identifiers and paths again at the server execution boundary.
 - Add integration tests for every command's public JSON shape.
 - Do not advertise an operation through `capabilities` before it is implemented.
+- A behaviour that is specific to an operating system, a distribution or a
+  version of some software (an apt-only path, a unit name that differs, a
+  minimum OpenSSH version) gets a row in the compatibility registry,
+  `docs/website-control-panel/devdocs/compatibility.md` in the
+  `orbden/website-control-panel` repository, in the same change.
 
 ## Shared helpers: use them, do not re-create them
 

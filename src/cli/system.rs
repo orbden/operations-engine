@@ -236,6 +236,21 @@ pub enum SystemCommand {
     /// Report pending apt upgrades, a pending reboot and the last apt refresh
     /// and upgrade (read-only; unreadable facts are `unknown`).
     UpdatesStatus,
+    /// Tighten the SSH daemon with one drop-in file
+    /// (`/etc/ssh/sshd_config.d/00-orbden-hardening.conf`): no password login
+    /// and/or root login with a key only. No flag removes the drop-in. The
+    /// daemon must accept the file and report the settings as in force before
+    /// the service is reloaded; any failure puts the previous file back.
+    SetSshdHardening {
+        #[arg(long = "no-passwords")]
+        no_passwords: bool,
+        #[arg(long = "root-keys-only")]
+        root_keys_only: bool,
+        #[arg(long = "request-id")]
+        request_id: String,
+        #[arg(long = "idempotency-key")]
+        idempotency_key: Option<String>,
+    },
     /// Remove every line holding the key with this SHA-256 fingerprint from
     /// a local account's `~/.ssh/authorized_keys`, keeping owner and mode and
     /// refusing to leave the file without a key.
@@ -307,6 +322,7 @@ impl SystemCommand {
             Self::UpdatesCheck { .. } => "system.updatesCheck",
             Self::UpdatesApply { .. } => "system.updatesApply",
             Self::DeleteSwap { .. } => "system.deleteSwap",
+            Self::SetSshdHardening { .. } => "system.setSshdHardening",
             Self::RemoveAuthorizedKey { .. } => "system.removeAuthorizedKey",
             Self::AddAuthorizedKey { .. } => "system.addAuthorizedKey",
             Self::ResizeSwap { .. } => "system.resizeSwap",

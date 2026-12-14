@@ -153,6 +153,17 @@ pub fn run(command: SystemCommand) -> Result<Response, ResponseBuildError> {
             &request_id,
             idempotency_key.as_deref(),
         ),
+        SystemCommand::SetSshdHardening {
+            no_passwords,
+            root_keys_only,
+            request_id,
+            idempotency_key,
+        } => set_sshd_hardening(
+            no_passwords,
+            root_keys_only,
+            &request_id,
+            idempotency_key.as_deref(),
+        ),
         SystemCommand::UpdatesStatus => updates_status(),
         SystemCommand::UpdatesCheck {
             request_id,
@@ -1261,6 +1272,68 @@ fn service(
             "system.service",
             ErrorCode::UnsupportedPlatform,
             "system.service requires a Unix host",
+        ))
+    }
+}
+
+fn set_sshd_hardening(
+    no_passwords: bool,
+    root_keys_only: bool,
+    request_id: &str,
+    key: Option<&str>,
+) -> Result<Response, ResponseBuildError> {
+    #[cfg(unix)]
+    {
+        use crate::{filesystem::ManagedRoot, site::TrustedRoot, system_sshd_hardening as op};
+        let request = match op::Request::parse(no_passwords, root_keys_only, request_id, key) {
+            Ok(v) => v,
+            Err(_) => {
+                return Ok(Response::failure(
+                    op::OPERATION,
+                    ErrorCode::InvalidInput,
+                    "request-id or idempotency-key is invalid",
+                ));
+            }
+        };
+        let state = match open_engine_state(op::OPERATION) {
+            Ok(v) => v,
+            Err(response) => return response,
+        };
+        let config_dir = match TrustedRoot::parse(std::path::Path::new(op::SSHD_CONFIG_DIR))
+            .map_err(|_| ())
+            .and_then(|root| ManagedRoot::open(&root).map_err(|_| ()))
+        {
+            Ok(v) => v,
+            Err(()) => {
+                return Ok(Response::failure(
+                    op::OPERATION,
+                    ErrorCode::InvalidInput,
+                    "this server has no /etc/ssh/sshd_config.d directory",
+                ));
+            }
+        };
+        let ctx = op::Context {
+            engine_state: &state,
+            config_dir: &config_dir,
+            main_config: std::path::Path::new(op::SSHD_CONFIG),
+            sshd_program: "sshd",
+            systemctl_program: "systemctl",
+        };
+        match op::execute(&ctx, &request, &CancellationToken::default()) {
+            Ok(v) | Err(op::Error::PostCommit { result: v }) => Response::success(op::OPERATION, v),
+            Err(e) => {
+                let (code, message) = e.protocol();
+                Ok(Response::failure(op::OPERATION, code, &message))
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (no_passwords, root_keys_only, request_id, key);
+        Ok(Response::failure(
+            "system.setSshdHardening",
+            ErrorCode::UnsupportedPlatform,
+            "SSH hardening requires a Linux host",
         ))
     }
 }
