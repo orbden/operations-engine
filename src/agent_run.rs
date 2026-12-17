@@ -211,6 +211,9 @@ pub fn run_selected(ctx: &Context<'_>, name: &str, dry_run: bool, timeout: Durat
     }
     let script: PathBuf = ctx.dir.join("agents").join(format!("{name}.sh"));
     trusted_script(&script)?;
+    if selection.is_some() && !std::fs::read_to_string(&script).map_err(|_| Error::Io)?.contains("WCP_DRILL_SNAPSHOT") {
+        return Err(Error::InvalidName);
+    }
     let unit = ctx
         .unit_dir
         .join(format!("{}{name}.service", agent_systemd::UNIT_PREFIX));
