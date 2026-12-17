@@ -71,6 +71,7 @@ pub struct StagingDefaults {
     pub disable_cron: bool,
     /// A must-use plugin short-circuits `wp_mail`.
     pub block_mail: bool,
+    pub capture_mail: bool,
     /// The same must-use plugin hides every WooCommerce payment gateway.
     pub block_payments: bool,
 }
@@ -83,16 +84,20 @@ impl StagingDefaults {
                 "noindex" => &mut out.noindex,
                 "disableCron" => &mut out.disable_cron,
                 "blockMail" => &mut out.block_mail,
+                "captureMail" => &mut out.capture_mail,
                 "blockPayments" => &mut out.block_payments,
                 _ => return Err(RequestError),
             };
             *flag = true;
         }
+        if out.capture_mail && out.block_mail {
+            return Err(RequestError);
+        }
         Ok(out)
     }
 
     fn needs_plugin(self) -> bool {
-        self.block_mail || self.block_payments
+        self.block_mail || self.block_payments || self.capture_mail
     }
 }
 
@@ -483,7 +488,11 @@ const SAFETY_PLUGIN: &str = "wcp-staging-safety.php";
 /// `wp-content` or `mu-plugins` could aim the write outside the staging site:
 /// both must be real directories, and an existing file of the same name is
 /// replaced, never followed.
-fn write_safety_plugin(root: &std::path::Path, defaults: StagingDefaults) -> Result<(), Error> {
+fn write_safety_plugin(
+    root: &std::path::Path,
+    defaults: StagingDefaults,
+    domain: &str,
+) -> Result<(), Error> {
     use std::io::Write;
     let real_dir = |path: &std::path::Path| -> Result<(), Error> {
         let meta = std::fs::symlink_metadata(path).map_err(Error::Io)?;
@@ -513,6 +522,12 @@ fn write_safety_plugin(root: &std::path::Path, defaults: StagingDefaults) -> Res
     let mut body = String::from(
         "<?php\n/**\n * Plugin Name: WCP staging safety\n * Description: Written by OrbDen when this copy was cloned, so it cannot mail or charge real customers. Delete this file to turn it off.\n */\ndefined('ABSPATH') || exit;\ndefine('WCP_STAGING_SAFETY', true);\n",
     );
+    if defaults.capture_mail {
+        let key = crate::util::sha256_hex(domain.as_bytes());
+        body.push_str(
+            &include_str!("wordpress_clone_mailpit.php.inc").replace("__SITE_KEY__", &key[..24]),
+        );
+    }
     if defaults.block_mail {
         body.push_str("add_filter('pre_wp_mail', '__return_false', PHP_INT_MAX);\n");
     }
@@ -726,7 +741,7 @@ fn clone_with_recovery(
         }
         if req.staging_defaults.needs_plugin() {
             // Before the ownership repair below, so the new file is the site user's.
-            write_safety_plugin(&absolute, req.staging_defaults)?;
+            write_safety_plugin(&absolute, req.staging_defaults, req.staging_domain.as_str())?;
         }
         repair_tree(&absolute, req.staging_uid, req.staging_gid, &[]).map_err(Error::Io)?;
         for (key, value) in [
@@ -1048,6 +1063,7 @@ mod tests {
                 noindex: true,
                 disable_cron: true,
                 block_mail: true,
+                capture_mail: false,
                 block_payments: true
             }
         );
@@ -1171,7 +1187,7 @@ mod tests {
             ..Default::default()
         };
         assert!(matches!(
-            write_safety_plugin(&root, defaults),
+            write_safety_plugin(&root, defaults, "stage.example.test"),
             Err(Error::UnsafeTarget)
         ));
         assert!(fs::read_dir(&outside).unwrap().next().is_none());
@@ -1180,7 +1196,7 @@ mod tests {
         fs::create_dir_all(root.join("wp-content")).unwrap();
         std::os::unix::fs::symlink(&outside, root.join("wp-content/mu-plugins")).unwrap();
         assert!(matches!(
-            write_safety_plugin(&root, defaults),
+            write_safety_plugin(&root, defaults, "stage.example.test"),
             Err(Error::UnsafeTarget)
         ));
         assert!(fs::read_dir(&outside).unwrap().next().is_none());
@@ -1194,7 +1210,7 @@ mod tests {
             root.join("wp-content/mu-plugins").join(SAFETY_PLUGIN),
         )
         .unwrap();
-        write_safety_plugin(&root, defaults).unwrap();
+        write_safety_plugin(&root, defaults, "stage.example.test").unwrap();
         assert_eq!(fs::read_to_string(&victim).unwrap(), "keep");
         assert!(
             fs::read_to_string(root.join("wp-content/mu-plugins").join(SAFETY_PLUGIN))
