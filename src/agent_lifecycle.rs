@@ -196,7 +196,7 @@ pub static AGENTS: [Agent; 7] = [
     },
     Agent {
         name: "backup-agent",
-        version: "1.2.0",
+        version: "1.3.0",
         default_schedule: None,
         configurable_schedule: false,
         script: include_str!("../resources/agents/backup-agent.sh"),
@@ -214,7 +214,7 @@ pub static AGENTS: [Agent; 7] = [
     },
     Agent {
         name: "backup-restore-drill",
-        version: "1.2.0",
+        version: "1.3.0",
         default_schedule: Some("0 3 * * *"),
         configurable_schedule: true,
         script: include_str!("../resources/agents/backup-restore-drill.sh"),
