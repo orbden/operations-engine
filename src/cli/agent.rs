@@ -76,6 +76,10 @@ pub enum AgentCommand {
         /// Kill the agent after this many seconds (1 to 3600).
         #[arg(long = "timeout-seconds", default_value_t = 300)]
         timeout_seconds: u64,
+        #[arg(long, requires = "snapshot")]
+        job: Option<String>,
+        #[arg(long, requires = "job")]
+        snapshot: Option<String>,
     },
     /// Write one agent's own configuration (`$WCP_DIR/agents/NAME.conf`, mode
     /// 0600) from a staged request file; values never appear in the answer.

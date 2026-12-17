@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # wcp-agent: backup-restore-drill
-# wcp-agent-version: 1.3.0
+# wcp-agent-version: 1.4.0
 # wcp-agent-description: Verifies database restores and downloads file snapshots into an isolated temporary directory
 
 set -euo pipefail
@@ -49,8 +49,17 @@ try:
 except (OSError, ValueError, KeyError):
     previous = -1
 index = (previous + 1) % len(jobs)
-state_path.write_text(json.dumps({"last_index": index}))
-job = jobs[index]
+selected_job = os.environ.get("WCP_DRILL_JOB")
+selected_snapshot = os.environ.get("WCP_DRILL_SNAPSHOT")
+if selected_job is not None or selected_snapshot is not None:
+    if not selected_job or not selected_snapshot or not re.fullmatch(r"[0-9]+-[0-9a-f]{32}", selected_snapshot):
+        sys.exit("Invalid restore drill selection")
+    job = next((item for item in jobs if str(item["id"]) == selected_job), None)
+    if job is None:
+        sys.exit("The selected backup job is unavailable")
+else:
+    state_path.write_text(json.dumps({"last_index": index}))
+    job = jobs[index]
 job_id = str(job["id"])
 start = time.time()
 result = {"ts": int(start), "job_id": job_id, "job_name": job.get("name", job_id),
@@ -61,7 +70,10 @@ try:
     markers = [p for p in markers if re.fullmatch(r"[0-9]+-[0-9a-f]{32}", p.parent.name)]
     if not markers:
         raise RuntimeError("No completed snapshot manifest; legacy dumps require manual verification")
-    marker = markers[-1]
+    marker = next((item for item in markers if item.parent.name == selected_snapshot), None) if selected_snapshot else markers[-1]
+    if marker is None:
+        raise RuntimeError("The selected backup generation is no longer available")
+    result["snapshot_id"] = marker.parent.name
     manifest = json.loads(marker.read_text())
     job_type = job.get("job_type", "db")
     if manifest.get("job_id") != job_id or manifest.get("job_type") != job_type:

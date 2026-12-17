@@ -28,8 +28,8 @@ pub fn run(command: AgentCommand) -> Result<Response, ResponseBuildError> {
         AgentCommand::Run {
             name,
             dry_run,
-            timeout_seconds,
-        } => run_agent(&name, dry_run, timeout_seconds),
+            timeout_seconds, job, snapshot,
+        } => run_agent(&name, dry_run, timeout_seconds, job.zip(snapshot)),
         AgentCommand::Configure { request_file } => configure(&request_file),
         AgentCommand::Validate {
             directory,
@@ -494,6 +494,7 @@ fn run_agent(
     name: &str,
     dry_run: bool,
     timeout_seconds: u64,
+    selection: Option<(String, String)>,
 ) -> Result<Response, ResponseBuildError> {
     #[cfg(unix)]
     {
@@ -512,11 +513,12 @@ fn run_agent(
                 .then_some("systemctl"),
             engine_binary: &engine,
         };
-        match agent_run::run(
+        match agent_run::run_selected(
             &context,
             name,
             dry_run,
             std::time::Duration::from_secs(timeout_seconds),
+            selection.as_ref().map(|(job, snapshot)| (job.as_str(), snapshot.as_str())),
         ) {
             Ok(report) => Response::success(agent_run::OPERATION, report),
             Err(error) => {
@@ -527,7 +529,7 @@ fn run_agent(
     }
     #[cfg(not(unix))]
     {
-        let _ = (name, dry_run, timeout_seconds);
+        let _ = (name, dry_run, timeout_seconds, selection);
         Ok(Response::failure(
             "agent.run",
             ErrorCode::UnsupportedPlatform,

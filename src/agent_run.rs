@@ -189,6 +189,17 @@ pub fn run(
     dry_run: bool,
     timeout: Duration,
 ) -> Result<RunReport, Error> {
+    run_selected(ctx, name, dry_run, timeout, None)
+}
+
+pub fn run_selected(ctx: &Context<'_>, name: &str, dry_run: bool, timeout: Duration, selection: Option<(&str, &str)>) -> Result<RunReport, Error> {
+    if let Some((job, snapshot)) = selection {
+        let valid = snapshot.split_once('-').is_some_and(|(stamp, suffix)| stamp.parse::<u64>().is_ok()
+            && suffix.len() == 32 && suffix.bytes().all(|b| b.is_ascii_hexdigit()));
+        if name != "backup-restore-drill" || dry_run || job.parse::<u64>().is_err() || !valid {
+            return Err(Error::InvalidName);
+        }
+    }
     if !valid_agent_name(name) {
         return Err(Error::InvalidName);
     }
@@ -200,11 +211,14 @@ pub fn run(
     }
     let script: PathBuf = ctx.dir.join("agents").join(format!("{name}.sh"));
     trusted_script(&script)?;
+    if selection.is_some() && !std::fs::read_to_string(&script).map_err(|_| Error::Io)?.contains("WCP_DRILL_SNAPSHOT") {
+        return Err(Error::InvalidName);
+    }
     let unit = ctx
         .unit_dir
         .join(format!("{}{name}.service", agent_systemd::UNIT_PREFIX));
     let sandboxed = ctx.systemctl.is_some() && unit.is_file();
-    if sandboxed && dry_run {
+    if sandboxed && (dry_run || selection.is_some()) {
         return Err(Error::DryRunNotSupported);
     }
     // Same lock the agent takes; held means a run is in progress.
@@ -235,6 +249,9 @@ pub fn run(
             .env("WCP_DRY_RUN", if dry_run { "1" } else { "0" })
             // A lock inherited from the caller must not make the script skip its own.
             .env(agent_helper::LOCK_HELD_ENV, "");
+    }
+    if let Some((job, snapshot)) = selection {
+        request = request.env("WCP_DRILL_JOB", job).env("WCP_DRILL_SNAPSHOT", snapshot);
     }
     let started_secs = unix_now_secs();
     let started = Instant::now();
