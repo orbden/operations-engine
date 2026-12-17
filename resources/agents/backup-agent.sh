@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # wcp-agent: backup-agent
-# wcp-agent-version: 1.2.0
+# wcp-agent-version: 1.3.0
 # wcp-agent-description: DB + file backups to S3/B2/R2 with Slack/Discord/webhook notifications
 
 set -euo pipefail
@@ -298,6 +298,8 @@ for job in jobs:
         "size_bytes": size_bytes,
         "duration_s": int(time.time() - start_ts),
     }
+    if status == "ok":
+        result["snapshot_id"] = generation
     if error_msg:
         result["error"] = error_msg
     if manifest.get("lines"):

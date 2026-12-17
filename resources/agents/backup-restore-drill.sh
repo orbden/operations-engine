@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # wcp-agent: backup-restore-drill
-# wcp-agent-version: 1.2.0
-# wcp-agent-description: Restores the latest DB backup into a throwaway container and compares restored schema/data with the immutable snapshot
+# wcp-agent-version: 1.3.0
+# wcp-agent-description: Verifies database restores and downloads file snapshots into an isolated temporary directory
 
 set -euo pipefail
 
@@ -40,7 +40,7 @@ conf_path = WCP_DIR / "backup.conf"
 if not conf_path.exists():
     sys.exit(0)
 with open(conf_path) as f:
-    jobs = [j for j in json.load(f).get("jobs", []) if j.get("job_type", "db") == "db" and j.get("enabled", True)]
+    jobs = [j for j in json.load(f).get("jobs", []) if j.get("job_type", "db") in ("db", "files") and j.get("enabled", True)]
 if not jobs:
     sys.exit(0)
 state_path = WCP_DIR / "restore-drill.state"
@@ -63,92 +63,121 @@ try:
         raise RuntimeError("No completed snapshot manifest; legacy dumps require manual verification")
     marker = markers[-1]
     manifest = json.loads(marker.read_text())
-    entries = manifest["databases"]
-    if manifest.get("job_id") != job_id or not entries:
-        raise RuntimeError("Invalid or empty snapshot coverage")
-    if job.get("database", "*") != "*" and [e["database"] for e in entries] != [job["database"]]:
-        raise RuntimeError("Snapshot database coverage mismatch")
-    db_type = job.get("db_type", "mariadb")
+    job_type = job.get("job_type", "db")
+    if manifest.get("job_id") != job_id or manifest.get("job_type") != job_type:
+        raise RuntimeError("Snapshot ownership mismatch")
+    if job_type == "files":
+        expected = manifest.get("files")
+        if not isinstance(expected, dict) or not expected:
+            raise RuntimeError("No file checksums in snapshot")
+        prefix = job.get("prefix", "backups").strip("/")
+        remote = f"{job['remote_name']}:{job['bucket']}" + ("/" + prefix if prefix else "")
+        remote += "/jobs/" + root.name + "/" + marker.parent.name + "/data"
+        with tempfile.TemporaryDirectory(dir=backup_dir, prefix="files-drill-") as temp:
+            config = shell_quote(str(WCP_DIR / "rclone.conf"))
+            checked(f"rclone --config {config} copy {shell_quote(remote)} {shell_quote(temp)}", "downloading the file snapshot")
+            base = Path(temp)
+            observed = {}
+            for path in base.rglob("*"):
+                if path.is_symlink() or (not path.is_dir() and not path.is_file()):
+                    raise RuntimeError("Unexpected entry in the downloaded snapshot")
+                if path.is_file():
+                    digest = hashlib.sha256()
+                    with path.open("rb") as stream:
+                        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                            digest.update(chunk)
+                    observed[path.relative_to(base).as_posix()] = digest.hexdigest()
+            if observed != expected:
+                raise RuntimeError("Restored file list or checksums differ from the manifest")
+            result["files_verified"] = len(observed)
+    else:
+        entries = manifest["databases"]
+        if manifest.get("job_id") != job_id or not entries:
+            raise RuntimeError("Invalid or empty snapshot coverage")
+        if job.get("database", "*") != "*" and [e["database"] for e in entries] != [job["database"]]:
+            raise RuntimeError("Snapshot database coverage mismatch")
+        db_type = job.get("db_type", "mariadb")
 
-    def image_of(container, what):
-        found = checked("docker inspect --format '{{.Config.Image}}' " + shell_quote(container), f"reading the {what}'s image")
-        if not found:
-            raise RuntimeError("Database image is unknown")
-        return found
+        def image_of(container, what):
+            found = checked("docker inspect --format '{{.Config.Image}}' " + shell_quote(container), f"reading the {what}'s image")
+            if not found:
+                raise RuntimeError("Database image is unknown")
+            return found
 
-    # A dump from a PostgreSQL line is restored into that line's own image;
-    # a line that is not running cannot be verified, which is an error.
-    line_services = {str(l.get("line")): str(l.get("service")) for l in job.get("lines") or []}
-    images = {}
+        # A dump from a PostgreSQL line is restored into that line's own image;
+        # a line that is not running cannot be verified, which is an error.
+        line_services = {str(l.get("line")): str(l.get("service")) for l in job.get("lines") or []}
+        images = {}
 
-    def image_for(entry):
-        line = entry.get("line")
-        if not line:
-            if None not in images:
-                images[None] = image_of(job["container"], "database container")
-            return images[None]
-        service = line_services.get(str(line))
-        if not service or not re.fullmatch(r"[A-Za-z0-9_-]+", str(line)):
-            raise RuntimeError(f"Snapshot names a PostgreSQL line the job does not know: {line}")
-        if line not in images:
-            container = compose_service_container(service)
-            if not container:
-                raise RuntimeError(f"PostgreSQL line {line} is not running, so its snapshot cannot be verified")
-            images[line] = image_of(container, f"PostgreSQL line {line}")
-        return images[line]
+        def image_for(entry):
+            line = entry.get("line")
+            if not line:
+                if None not in images:
+                    images[None] = image_of(job["container"], "database container")
+                return images[None]
+            service = line_services.get(str(line))
+            if not service or not re.fullmatch(r"[A-Za-z0-9_-]+", str(line)):
+                raise RuntimeError(f"Snapshot names a PostgreSQL line the job does not know: {line}")
+            if line not in images:
+                container = compose_service_container(service)
+                if not container:
+                    raise RuntimeError(f"PostgreSQL line {line} is not running, so its snapshot cannot be verified")
+                images[line] = image_of(container, f"PostgreSQL line {line}")
+            return images[line]
 
-    for entry in entries:
-        image = image_for(entry)
-        database = entry["database"]
-        if not re.fullmatch(r"[A-Za-z0-9_-]+", database) or Path(entry["file"]).name != entry["file"]:
-            raise RuntimeError("Invalid snapshot path/database")
-        dump = marker.parent / "data" / entry["file"]
-        with open(dump, "rb") as f:
-            digest = hashlib.sha256()
-            for chunk in iter(lambda: f.read(1024 * 1024), b""):
-                digest.update(chunk)
-        if digest.hexdigest() != entry["sha256"]:
-            raise RuntimeError("Snapshot checksum mismatch")
-        with gzip.open(dump, "rb") as f:
-            if sql_digest(f) != entry["sql_sha256"]:
-                raise RuntimeError("SQL snapshot checksum mismatch")
-        name = "wcp-drill-" + os.urandom(12).hex()
-        password = os.urandom(24).hex()
-        try:
-            env = "MARIADB_ROOT_PASSWORD" if db_type == "mariadb" else "POSTGRES_PASSWORD"
-            db_env = "MARIADB_DATABASE" if db_type == "mariadb" else "POSTGRES_DB"
-            checked(f"docker run -d --name {name} -e {env}={password} -e {db_env}={shell_quote(database)} {shell_quote(image)}", "starting the throwaway database")
-            # The image first starts a temporary server (no network, socket only)
-            # to set the database up, stops it, and starts the real one. A probe
-            # over the socket can reach the temporary one and report ready just
-            # before it goes away, which made the restore below fail now and
-            # then under load. Over TCP only the real server answers.
-            for attempt in range(30):
-                probe = (f"docker exec -e MYSQL_PWD={password} {name} mariadb -uroot -h127.0.0.1 {shell_quote(database)} -e 'SELECT 1'" if db_type == "mariadb"
-                         else f"docker exec -e PGPASSWORD={password} {name} psql -v ON_ERROR_STOP=1 -h 127.0.0.1 -U postgres {shell_quote(database)} -c 'SELECT 1'")
-                if run(probe, timeout=5).returncode == 0:
-                    break
-                time.sleep(1)
-            else:
-                raise RuntimeError("Throwaway database did not become ready")
-            client = (f"docker exec -i -e MYSQL_PWD={password} {name} mariadb -uroot {shell_quote(database)}" if db_type == "mariadb"
-                      else f"docker exec -i -e PGPASSWORD={password} {name} psql -v ON_ERROR_STOP=1 -U postgres {shell_quote(database)}")
-            checked(f"gunzip -c {shell_quote(str(dump))} | {client}", "loading the snapshot into the throwaway database")
-            with tempfile.TemporaryDirectory(dir=backup_dir) as temp:
-                restored = Path(temp) / "restored.sql"
-                checked(database_dump_command(db_type, name, password, database) + " > " + shell_quote(str(restored)), "dumping the restored database")
-                with open(restored, "rb") as f:
-                    if sql_digest(f) != entry["sql_sha256"]:
-                        raise RuntimeError("Restored schema/data differs from the SQL snapshot")
-            result["databases_verified"].append(database)
-        finally:
-            checked(f"docker rm -f {name}", "removing the throwaway database")
+        for entry in entries:
+            image = image_for(entry)
+            database = entry["database"]
+            if not re.fullmatch(r"[A-Za-z0-9_-]+", database) or Path(entry["file"]).name != entry["file"]:
+                raise RuntimeError("Invalid snapshot path/database")
+            dump = marker.parent / "data" / entry["file"]
+            with open(dump, "rb") as f:
+                digest = hashlib.sha256()
+                for chunk in iter(lambda: f.read(1024 * 1024), b""):
+                    digest.update(chunk)
+            if digest.hexdigest() != entry["sha256"]:
+                raise RuntimeError("Snapshot checksum mismatch")
+            with gzip.open(dump, "rb") as f:
+                if sql_digest(f) != entry["sql_sha256"]:
+                    raise RuntimeError("SQL snapshot checksum mismatch")
+            name = "wcp-drill-" + os.urandom(12).hex()
+            password = os.urandom(24).hex()
+            try:
+                env = "MARIADB_ROOT_PASSWORD" if db_type == "mariadb" else "POSTGRES_PASSWORD"
+                db_env = "MARIADB_DATABASE" if db_type == "mariadb" else "POSTGRES_DB"
+                checked(f"docker run -d --name {name} -e {env}={password} -e {db_env}={shell_quote(database)} {shell_quote(image)}", "starting the throwaway database")
+                # The image first starts a temporary server (no network, socket only)
+                # to set the database up, stops it, and starts the real one. A probe
+                # over the socket can reach the temporary one and report ready just
+                # before it goes away, which made the restore below fail now and
+                # then under load. Over TCP only the real server answers.
+                for attempt in range(30):
+                    probe = (f"docker exec -e MYSQL_PWD={password} {name} mariadb -uroot -h127.0.0.1 {shell_quote(database)} -e 'SELECT 1'" if db_type == "mariadb"
+                             else f"docker exec -e PGPASSWORD={password} {name} psql -v ON_ERROR_STOP=1 -h 127.0.0.1 -U postgres {shell_quote(database)} -c 'SELECT 1'")
+                    if run(probe, timeout=5).returncode == 0:
+                        break
+                    time.sleep(1)
+                else:
+                    raise RuntimeError("Throwaway database did not become ready")
+                client = (f"docker exec -i -e MYSQL_PWD={password} {name} mariadb -uroot {shell_quote(database)}" if db_type == "mariadb"
+                          else f"docker exec -i -e PGPASSWORD={password} {name} psql -v ON_ERROR_STOP=1 -U postgres {shell_quote(database)}")
+                checked(f"gunzip -c {shell_quote(str(dump))} | {client}", "loading the snapshot into the throwaway database")
+                with tempfile.TemporaryDirectory(dir=backup_dir) as temp:
+                    restored = Path(temp) / "restored.sql"
+                    checked(database_dump_command(db_type, name, password, database) + " > " + shell_quote(str(restored)), "dumping the restored database")
+                    with open(restored, "rb") as f:
+                        if sql_digest(f) != entry["sql_sha256"]:
+                            raise RuntimeError("Restored schema/data differs from the SQL snapshot")
+                result["databases_verified"].append(database)
+            finally:
+                checked(f"docker rm -f {name}", "removing the throwaway database")
     manifest["restore_verified"] = True
     marker.write_text(json.dumps(manifest))
     prefix = job.get("prefix", "backups").strip("/")
     remote = f"{job['remote_name']}:{job['bucket']}" + ("/" + prefix if prefix else "")
     remote += "/jobs/" + root.name + "/" + marker.parent.name + "/manifest.json"
     checked("rclone --config " + shell_quote(str(WCP_DIR / "rclone.conf")) + " copyto " + shell_quote(str(marker)) + " " + shell_quote(remote), "uploading the verified manifest")
+    result["snapshot_id"] = marker.parent.name
     result["status"] = "ok"
 except Exception as e:
     result["error"] = str(e)
