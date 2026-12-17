@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # wcp-agent: backup-restore-drill
-# wcp-agent-version: 1.4.0
+# wcp-agent-version: 1.4.1
 # wcp-agent-description: Verifies database restores and downloads file snapshots into an isolated temporary directory
 
 set -euo pipefail
@@ -10,7 +10,7 @@ export WCP_DIR
 trap 'ec=$?; mkdir -p "$WCP_DIR/agents"; echo "{\"ts\":$(date +%s),\"exit_code\":$ec}" > "$WCP_DIR/agents/backup-restore-drill.heartbeat"' EXIT
 
 python3 - << 'PYEOF'
-import fcntl, gzip, hashlib, json, os, re, sys, tempfile, time
+import fcntl, gzip, hashlib, json, os, re, shutil, sys, tempfile, time
 from pathlib import Path
 
 WCP_DIR = Path(os.environ.get("WCP_DIR", "/root/.wcp"))
@@ -87,7 +87,15 @@ try:
         remote += "/jobs/" + root.name + "/" + marker.parent.name + "/data"
         with tempfile.TemporaryDirectory(dir=backup_dir, prefix="files-drill-") as temp:
             config = shell_quote(str(WCP_DIR / "rclone.conf"))
-            checked(f"rclone --config {config} copy {shell_quote(remote)} {shell_quote(temp)}", "downloading the file snapshot")
+            size = json.loads(checked(f"rclone --config {config} size --json {shell_quote(remote)}", "estimating file restore disk space"))
+            needed = size.get("bytes")
+            if not isinstance(needed, int) or needed <= 0 or size.get("sizeless", 0):
+                raise RuntimeError("The remote snapshot size could not be established")
+            free = shutil.disk_usage(temp).free
+            reserve = max(64 * 1024 * 1024, needed // 10)
+            if needed + reserve > free:
+                raise RuntimeError(f"Insufficient space for file restore: {needed} bytes plus {reserve} bytes reserve required, {free} bytes free")
+            checked(f"rclone --config {config} copy --max-transfer {needed}B {shell_quote(remote)} {shell_quote(temp)}", "downloading the file snapshot")
             base = Path(temp)
             observed = {}
             for path in base.rglob("*"):
