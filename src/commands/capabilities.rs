@@ -51,6 +51,7 @@ struct Features {
     /// engine without this field rejects the key, so clients send it only when
     /// this is true.
     panel_state_backup_jobs: bool,
+    panel_state_operational_records: bool,
     content_recovery_evidence: bool,
     /// The sensitive-path catalog `ingress.applyAdminPaths` accepts, per site
     /// kind. Absent on an engine without the operation.
@@ -354,6 +355,7 @@ pub fn run() -> Result<Response, ResponseBuildError> {
                 drupal_update_site: true,
                 debug_log_gzip: true,
                 panel_state_backup_jobs: cfg!(unix),
+                panel_state_operational_records: cfg!(unix),
                 content_recovery_evidence: true,
                 admin_paths: admin_paths_catalog(),
                 admin_paths_combined: true,

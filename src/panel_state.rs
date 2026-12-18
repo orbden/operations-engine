@@ -34,6 +34,8 @@
 //!   like secrets are refused (never rewritten), free text is length-bounded.
 //!   The documents are plain JSON and carry no secret on purpose.
 
+pub mod operational;
+
 use std::{collections::BTreeMap, io, time::Duration};
 
 use serde::{Deserialize, Serialize};
@@ -180,6 +182,8 @@ pub struct SiteSettings {
     pub smoke_urls: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub valkey_slot: Option<u16>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub operational_records: BTreeMap<String, Value>,
 }
 
 /// Settings of the server. The shapes belong to the panel; the engine bounds
@@ -197,6 +201,8 @@ pub struct ServerSettings {
     /// generates. The cloud credentials they use are not part of a job.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub backup_jobs: BTreeMap<String, BackupJob>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub operational_records: BTreeMap<String, Value>,
 }
 
 /// One remote backup job as the panel records it.
@@ -444,6 +450,7 @@ impl NodeDeploy {
 
 impl SiteSettings {
     pub fn validate(&self) -> Result<(), Rejected> {
+        if !operational::valid_records(true, &self.operational_records) { return reject("Invalid site operational records"); }
         if self.domain != self.domain.to_ascii_lowercase() || !is_dns_name_or_ipv4(&self.domain) {
             return reject("domain must be a lowercase host name");
         }
@@ -509,6 +516,7 @@ fn bounded_json(value: &Value, depth: usize, nodes: &mut usize) -> Result<(), Re
 
 impl ServerSettings {
     pub fn validate(&self) -> Result<(), Rejected> {
+        if !operational::valid_records(false, &self.operational_records) { return reject("Invalid server operational records"); }
         let mut nodes = 0;
         for value in [&self.resource_alerts, &self.ai_policy]
             .into_iter()
