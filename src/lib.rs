@@ -103,6 +103,7 @@ pub mod runtime_patch_status;
 pub mod rust_limits;
 pub mod secret_result;
 pub mod security_affected;
+pub mod security_automatic;
 pub mod security_baseline;
 pub mod security_feed;
 #[cfg(unix)]

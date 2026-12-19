@@ -415,6 +415,21 @@ pub enum SecurityCommand {
         #[arg(long = "idempotency-key")]
         idempotency_key: Option<String>,
     },
+    /// Switch the daily automatic application of accepted security fixes on or
+    /// off (root-owned request file with the time and the confirmation phrase).
+    SetAutomatic {
+        #[arg(long = "request-file")]
+        request_file: PathBuf,
+        #[arg(long = "request-id")]
+        request_id: String,
+    },
+    /// The daily run of the automatic security updates (started by the timer).
+    RunAutomatic {
+        #[arg(long = "request-id")]
+        request_id: String,
+    },
+    /// Report the automatic security updates setting, its blocks and last run (read-only).
+    AutomaticStatus,
     /// List the most recent checks (read-only, newest first).
     History {
         #[arg(long)]
@@ -464,6 +479,9 @@ impl SecurityCommand {
             Self::Status => "security.status",
             Self::History { .. } => "security.history",
             Self::Affected => "security.affected",
+            Self::SetAutomatic { .. } => "security.setAutomatic",
+            Self::RunAutomatic { .. } => "security.runAutomatic",
+            Self::AutomaticStatus => "security.automaticStatus",
             Self::DockerImageReplace { .. } => "security.dockerImageReplace",
             Self::BaselineCapture { .. } => "security.baselineCapture",
             Self::BaselineCompare { .. } => "security.baselineCompare",
