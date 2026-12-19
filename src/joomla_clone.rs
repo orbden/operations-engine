@@ -306,6 +306,64 @@ fn rewrite_configuration(text: &str, rewrite: &Rewrite<'_>) -> Result<String, Co
     };
     optional.push(("live_site", live));
 
+    apply_properties(text, &required, &optional)
+}
+
+/// The `configuration.php` of an imported backup: its database here, and the
+/// paths Joomla keeps under its root moved to the new root. Every property that
+/// has to change must be present exactly once in the plain shape.
+pub(crate) fn rewrite_for_import(
+    text: &str,
+    db_name: &str,
+    db_user: &str,
+    db_password: &str,
+    db_host: &str,
+    root: &std::path::Path,
+) -> Result<String, ConfigError> {
+    let dbtype = read_string(text, "dbtype")?.to_ascii_lowercase();
+    if dbtype != "mysqli" && dbtype != "pdomysql" {
+        return Err(ConfigError::Unsupported);
+    }
+    let required: Vec<(&'static str, String)> = vec![
+        ("db", php_single_quote(db_name)),
+        ("user", php_single_quote(db_user)),
+        ("password", php_single_quote(db_password)),
+        ("host", php_single_quote(db_host)),
+    ];
+    // Present or not, these are Joomla's own places under the root; a backup
+    // from another host names that host's directories.
+    let mut optional: Vec<(&'static str, Option<String>)> = [
+        ("log_path", "administrator/logs"),
+        ("tmp_path", "tmp"),
+        ("cache_path", "administrator/cache"),
+    ]
+    .into_iter()
+    .map(|(name, under)| {
+        (
+            name,
+            Some(php_single_quote(&root.join(under).to_string_lossy())),
+        )
+    })
+    .collect();
+    // A non-empty `live_site` names the old address; Joomla detects its own.
+    let live = match read_string(text, "live_site") {
+        Ok(value) if !value.is_empty() => Some(php_single_quote("")),
+        Ok(_) => None,
+        Err(ConfigError::Property(_)) if !text.contains("public $live_site ") => None,
+        Err(error) => return Err(error),
+    };
+    optional.push(("live_site", live));
+
+    apply_properties(text, &required, &optional)
+}
+
+/// Rewrites the `public $name = value;` lines: every required property must be
+/// present exactly once; an optional one at most once, and `None` leaves it.
+fn apply_properties(
+    text: &str,
+    required: &[(&'static str, String)],
+    optional: &[(&'static str, Option<String>)],
+) -> Result<String, ConfigError> {
     let mut counts = std::collections::HashMap::<&str, usize>::new();
     let mut out = String::with_capacity(text.len());
     for line in text.split_inclusive('\n') {
@@ -333,12 +391,12 @@ fn rewrite_configuration(text: &str, rewrite: &Rewrite<'_>) -> Result<String, Co
         }
         out.push_str(newline);
     }
-    for (name, _) in &required {
+    for (name, _) in required {
         if counts.get(name) != Some(&1) {
             return Err(ConfigError::Property(name));
         }
     }
-    for (name, _) in &optional {
+    for (name, _) in optional {
         if counts.get(name).copied().unwrap_or(0) > 1 {
             return Err(ConfigError::Property(name));
         }
