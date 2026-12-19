@@ -145,6 +145,7 @@ fn capabilities_describe_only_implemented_operations() {
             "wordpress.migrateExport",
             "wordpress.migrateDiscard",
             "wordpress.migrateImport",
+            "site.inspectBackup",
             "wordpress.updateCore",
             "wordpress.updatePlugins",
             "wordpress.updateThemes",

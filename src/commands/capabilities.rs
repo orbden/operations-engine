@@ -206,6 +206,7 @@ pub const OPERATIONS: &[&str] = &[
     "wordpress.migrateExport",
     "wordpress.migrateDiscard",
     "wordpress.migrateImport",
+    "site.inspectBackup",
     "wordpress.updateCore",
     "wordpress.updatePlugins",
     "wordpress.updateThemes",

@@ -359,6 +359,12 @@ pub enum SiteCommand {
         #[arg(long = "request-id")]
         request_id: String,
     },
+    /// Read a staged backup (database dump + files archive) of a WordPress,
+    /// Joomla, Drupal or Nextcloud site and print what it is. Changes nothing.
+    InspectBackup {
+        #[arg(long = "request-id")]
+        request_id: String,
+    },
     /// Roll back `site.importArchive`, `wordpress.migrateImport` and
     /// `wordpress.clone` runs that a killed engine left half done.
     RecoverContent {
@@ -471,6 +477,7 @@ impl SiteCommand {
             Self::ExportArchive { .. } => "site.exportArchive",
             Self::ImportArchive { .. } => "site.importArchive",
             Self::DiscardArchive { .. } => "site.discardArchive",
+            Self::InspectBackup { .. } => "site.inspectBackup",
             Self::RecoverContent { .. } => "site.recoverContent",
             Self::Reconcile { .. } => "site.reconcile",
             Self::MigrateRuntime { .. } => "site.migrateRuntime",

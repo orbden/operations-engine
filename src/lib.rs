@@ -173,6 +173,8 @@ pub mod wordpress_clone;
 pub mod wordpress_debug_log;
 pub mod wordpress_drop_tables;
 pub mod wordpress_import;
+#[cfg(unix)]
+pub mod site_inspect_backup;
 pub mod wordpress_install;
 pub mod wordpress_migrate_export;
 pub mod wordpress_migrate_import;
