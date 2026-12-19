@@ -730,6 +730,13 @@ engine invokes `docker exec` with a fixed argv and passes the developer-owned
 PHP fragment as one argument to `wp eval`; no caller-controlled command text
 is interpreted by a shell.
 
+Two actions take a `keep` number (1 to 100), and only they accept it: `revisionsKeep` deletes all
+but the newest `keep` revisions of every post (through `wp_delete_post_revision`, so revision
+metadata goes with them), and `preview` reads and changes nothing: it prints one JSON object with
+`keep`, `revisions` (all), `revisionsOver` (how many `revisionsKeep` with this `keep` would delete),
+`transients` and `transientBytes` (non-timeout transient options, site transients included) and
+`expiredTransients`. `features.wordpressCleanupKeep` tells a client the engine knows both.
+
 ## `wordpress.install`
 
 `wordpress install` accepts a root-owned JSON request containing the
