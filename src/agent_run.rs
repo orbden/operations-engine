@@ -192,10 +192,19 @@ pub fn run(
     run_selected(ctx, name, dry_run, timeout, None)
 }
 
-pub fn run_selected(ctx: &Context<'_>, name: &str, dry_run: bool, timeout: Duration, selection: Option<(&str, &str)>) -> Result<RunReport, Error> {
+pub fn run_selected(
+    ctx: &Context<'_>,
+    name: &str,
+    dry_run: bool,
+    timeout: Duration,
+    selection: Option<(&str, &str)>,
+) -> Result<RunReport, Error> {
     if let Some((job, snapshot)) = selection {
-        let valid = snapshot.split_once('-').is_some_and(|(stamp, suffix)| stamp.parse::<u64>().is_ok()
-            && suffix.len() == 32 && suffix.bytes().all(|b| b.is_ascii_hexdigit()));
+        let valid = snapshot.split_once('-').is_some_and(|(stamp, suffix)| {
+            stamp.parse::<u64>().is_ok()
+                && suffix.len() == 32
+                && suffix.bytes().all(|b| b.is_ascii_hexdigit())
+        });
         if name != "backup-restore-drill" || dry_run || job.parse::<u64>().is_err() || !valid {
             return Err(Error::InvalidName);
         }
@@ -211,7 +220,11 @@ pub fn run_selected(ctx: &Context<'_>, name: &str, dry_run: bool, timeout: Durat
     }
     let script: PathBuf = ctx.dir.join("agents").join(format!("{name}.sh"));
     trusted_script(&script)?;
-    if selection.is_some() && !std::fs::read_to_string(&script).map_err(|_| Error::Io)?.contains("WCP_DRILL_SNAPSHOT") {
+    if selection.is_some()
+        && !std::fs::read_to_string(&script)
+            .map_err(|_| Error::Io)?
+            .contains("WCP_DRILL_SNAPSHOT")
+    {
         return Err(Error::InvalidName);
     }
     let unit = ctx
@@ -251,7 +264,9 @@ pub fn run_selected(ctx: &Context<'_>, name: &str, dry_run: bool, timeout: Durat
             .env(agent_helper::LOCK_HELD_ENV, "");
     }
     if let Some((job, snapshot)) = selection {
-        request = request.env("WCP_DRILL_JOB", job).env("WCP_DRILL_SNAPSHOT", snapshot);
+        request = request
+            .env("WCP_DRILL_JOB", job)
+            .env("WCP_DRILL_SNAPSHOT", snapshot);
     }
     let started_secs = unix_now_secs();
     let started = Instant::now();

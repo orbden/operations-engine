@@ -28,7 +28,9 @@ pub fn run(command: AgentCommand) -> Result<Response, ResponseBuildError> {
         AgentCommand::Run {
             name,
             dry_run,
-            timeout_seconds, job, snapshot,
+            timeout_seconds,
+            job,
+            snapshot,
         } => run_agent(&name, dry_run, timeout_seconds, job.zip(snapshot)),
         AgentCommand::Configure { request_file } => configure(&request_file),
         AgentCommand::Validate {
@@ -518,7 +520,9 @@ fn run_agent(
             name,
             dry_run,
             std::time::Duration::from_secs(timeout_seconds),
-            selection.as_ref().map(|(job, snapshot)| (job.as_str(), snapshot.as_str())),
+            selection
+                .as_ref()
+                .map(|(job, snapshot)| (job.as_str(), snapshot.as_str())),
         ) {
             Ok(report) => Response::success(agent_run::OPERATION, report),
             Err(error) => {

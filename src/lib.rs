@@ -123,6 +123,8 @@ pub mod site_file;
 #[cfg(unix)]
 pub mod site_identity;
 #[cfg(unix)]
+pub mod site_inspect_backup;
+#[cfg(unix)]
 pub mod site_list;
 pub mod site_manifest;
 pub mod site_migrate_runtime;
@@ -173,8 +175,6 @@ pub mod wordpress_clone;
 pub mod wordpress_debug_log;
 pub mod wordpress_drop_tables;
 pub mod wordpress_import;
-#[cfg(unix)]
-pub mod site_inspect_backup;
 pub mod wordpress_install;
 pub mod wordpress_migrate_export;
 pub mod wordpress_migrate_import;
