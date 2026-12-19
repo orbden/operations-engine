@@ -610,7 +610,7 @@ mod tests {
         ),
         (
             "backup-restore-drill",
-            "8de6fd7352d37933bd9e6672a66c231b7a09bbdc3fedc3c6afa7d4dff5c8626a",
+            "6abf1cc12aa91b1c4a20b3900853516aaea00747759d4d3bcdff6eb6acdb0639",
         ),
         (
             "error-log-digest",
