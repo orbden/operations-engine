@@ -1300,8 +1300,39 @@ fn cleanup(path: &std::path::Path) -> Result<Response, ResponseBuildError> {
                 "WordPress root is outside configured content roots",
             ));
         }
+        let mut note = None;
+        if request.needs_snapshot() {
+            use crate::{backup_delete::BACKUP_ROOT, filesystem::ManagedRoot, site::TrustedRoot};
+            let backups = std::fs::create_dir_all(BACKUP_ROOT)
+                .ok()
+                .and_then(|()| TrustedRoot::parse(std::path::Path::new(BACKUP_ROOT)).ok())
+                .and_then(|root| ManagedRoot::open(&root).ok());
+            let stamp = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos());
+            let taken = match backups {
+                Some(root) => wordpress::snapshot(&request, "docker", &root, stamp),
+                None => Err(wordpress::ExecuteError::Snapshot),
+            };
+            match taken {
+                Ok(relative) => note = Some(relative),
+                Err(error) => {
+                    let (code, message) = error.protocol();
+                    return Ok(Response::failure(wordpress::OPERATION, code, message));
+                }
+            }
+        }
         match wordpress::execute(&request, "docker") {
-            Ok(value) => Response::success(wordpress::OPERATION, value),
+            Ok(mut value) => {
+                if let Some(relative) = note {
+                    value.output = format!(
+                        "{}Database backup: {}/{relative}\n",
+                        value.output,
+                        crate::backup_delete::BACKUP_ROOT
+                    );
+                }
+                Response::success(wordpress::OPERATION, value)
+            }
             Err(error) => {
                 let (code, message) = error.protocol();
                 Ok(Response::failure(wordpress::OPERATION, code, message))

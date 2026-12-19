@@ -68,6 +68,9 @@ struct Features {
     security_image_replace: bool,
     /// `wordpress.cleanup` knows `revisionsKeep` and `preview` (with `keep`).
     wordpress_cleanup_keep: bool,
+    /// `wordpress.cleanup` `revisionsKeep` dumps the database to the backup
+    /// root first and stops if the dump fails.
+    wordpress_cleanup_snapshot: bool,
 }
 
 #[derive(Serialize)]
@@ -372,6 +375,7 @@ pub fn run() -> Result<Response, ResponseBuildError> {
                 admin_paths_combined: true,
                 security_image_replace: true,
                 wordpress_cleanup_keep: true,
+                wordpress_cleanup_snapshot: true,
             },
         },
     )
