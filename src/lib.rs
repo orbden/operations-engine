@@ -182,6 +182,7 @@ pub mod wordpress_multisite_delete_site;
 pub mod wordpress_rotate_credentials;
 pub mod wordpress_smtp_relay;
 pub mod wordpress_update;
+pub mod wordpress_valkey_config;
 
 use cli::{Cli, Command};
 use error::ErrorCode;

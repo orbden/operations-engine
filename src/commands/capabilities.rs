@@ -223,6 +223,7 @@ pub const OPERATIONS: &[&str] = &[
     // install), carried by `wordpress.boundedAction`.
     "wordpress.typedActions",
     "wordpress.setSmtpRelay",
+    "wordpress.setValkeyAccess",
     "wordpress.rotateDebugLog",
     "cms.clearCache",
     "cms.maintenance",

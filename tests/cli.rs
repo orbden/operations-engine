@@ -155,6 +155,7 @@ fn capabilities_describe_only_implemented_operations() {
             "wordpress.boundedAction",
             "wordpress.typedActions",
             "wordpress.setSmtpRelay",
+            "wordpress.setValkeyAccess",
             "wordpress.rotateDebugLog",
             "cms.clearCache",
             "cms.maintenance",

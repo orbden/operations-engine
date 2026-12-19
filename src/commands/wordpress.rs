@@ -7,7 +7,7 @@ use crate::{
     wordpress_import, wordpress_install,
     wordpress_migrate_export::EXPORT_OPERATION,
     wordpress_migrate_import, wordpress_multisite_delete_site, wordpress_rotate_credentials,
-    wordpress_smtp_relay, wordpress_update,
+    wordpress_smtp_relay, wordpress_update, wordpress_valkey_config,
 };
 
 /// The operation name of a command that runs WP-CLI inside the site's
@@ -28,6 +28,7 @@ fn wp_cli_operation(command: &WordpressCommand) -> Option<&'static str> {
         WordpressCommand::DropTables { .. } => wordpress_drop_tables::OPERATION,
         WordpressCommand::BoundedAction { .. } => wordpress_bounded_action::OPERATION,
         WordpressCommand::SetSmtpRelay { .. } => wordpress_smtp_relay::OPERATION,
+        WordpressCommand::SetValkeyAccess { .. } => wordpress_valkey_config::OPERATION,
         WordpressCommand::MigrateDiscard { .. } | WordpressCommand::RotateDebugLog { .. } => {
             return None;
         }
@@ -127,6 +128,11 @@ pub fn run(command: WordpressCommand) -> Result<Response, ResponseBuildError> {
             request_id,
             idempotency_key,
         } => set_smtp_relay(&request_file, &request_id, idempotency_key.as_deref()),
+        WordpressCommand::SetValkeyAccess {
+            request_file,
+            request_id,
+            idempotency_key,
+        } => set_valkey_access(&request_file, &request_id, idempotency_key.as_deref()),
         WordpressCommand::RotateDebugLog {
             path,
             keep,
@@ -1006,6 +1012,101 @@ fn set_smtp_relay(
             wordpress_smtp_relay::OPERATION,
             ErrorCode::UnsupportedPlatform,
             "wordpress.setSmtpRelay requires a Unix host",
+        ))
+    }
+}
+
+fn set_valkey_access(
+    path: &std::path::Path,
+    request_id: &str,
+    idempotency_key: Option<&str>,
+) -> Result<Response, ResponseBuildError> {
+    #[cfg(unix)]
+    {
+        use crate::filesystem::ManagedRoot;
+        let config = match crate::config::EngineConfig::load_root_owned(std::path::Path::new(
+            "/etc/operations-engine/config.json",
+        )) {
+            Ok(v) => v,
+            Err(_) => {
+                return Ok(Response::failure(
+                    wordpress_valkey_config::OPERATION,
+                    ErrorCode::Internal,
+                    crate::commands::CONFIG_UNAVAILABLE_MESSAGE,
+                ));
+            }
+        };
+        let json = match read_root_owned_content_file(path) {
+            Ok(v) => v,
+            Err(_) => {
+                return Ok(Response::failure(
+                    wordpress_valkey_config::OPERATION,
+                    ErrorCode::InvalidInput,
+                    "request-file must be a root-owned regular file",
+                ));
+            }
+        };
+        let request =
+            match wordpress_valkey_config::Request::parse(&json, request_id, idempotency_key) {
+                Ok(v) => v,
+                Err(_) => {
+                    return Ok(Response::failure(
+                        wordpress_valkey_config::OPERATION,
+                        ErrorCode::InvalidInput,
+                        "request-file is not a valid Valkey access plan",
+                    ));
+                }
+            };
+        if !config
+            .content_roots
+            .iter()
+            .any(|root| request.root().starts_with(root.as_path()))
+        {
+            return Ok(Response::failure(
+                wordpress_valkey_config::OPERATION,
+                ErrorCode::InvalidInput,
+                "WordPress root is outside configured content roots",
+            ));
+        }
+        let state = match ManagedRoot::open(&config.state_root) {
+            Ok(v) => v,
+            Err(_) => {
+                return Ok(Response::failure(
+                    wordpress_valkey_config::OPERATION,
+                    ErrorCode::Internal,
+                    "engine state root is unavailable",
+                ));
+            }
+        };
+        let context = wordpress_valkey_config::Context {
+            engine_state: &state,
+            docker_program: "docker",
+        };
+        match wordpress_valkey_config::execute(
+            &context,
+            &request,
+            &crate::process::CancellationToken::default(),
+        ) {
+            Ok(v) | Err(wordpress_valkey_config::Error::PostCommit { result: v }) => {
+                Response::success(wordpress_valkey_config::OPERATION, v)
+            }
+            Err(e) => {
+                let (code, message) = e.protocol();
+                Ok(Response::failure(
+                    wordpress_valkey_config::OPERATION,
+                    code,
+                    &message,
+                ))
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (path, request_id, idempotency_key);
+        Ok(Response::failure(
+            wordpress_valkey_config::OPERATION,
+            ErrorCode::UnsupportedPlatform,
+            "wordpress.setValkeyAccess requires a Unix host",
         ))
     }
 }
