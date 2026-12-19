@@ -56,6 +56,40 @@ use crate::{
 
 pub const OPERATION: &str = "wordpress.migrateImport";
 
+/// What the imported tree is. Despite the operation's name, a plan that names
+/// an `application` imports that one: the files, the dump and the recovery are
+/// the same, only the configuration step and the probe differ. Without the
+/// field the operation is the WordPress migration it always was.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Application {
+    Wordpress,
+    Joomla,
+    Drupal,
+}
+
+impl Application {
+    fn parse(value: Option<&str>) -> Option<Self> {
+        match value {
+            None | Some("wordpress") => Some(Self::Wordpress),
+            Some("joomla") => Some(Self::Joomla),
+            Some("drupal") => Some(Self::Drupal),
+            Some(_) => None,
+        }
+    }
+
+    /// The file that holds the database settings, from the site root.
+    fn config_file(self) -> &'static str {
+        match self {
+            Self::Wordpress => "wp-config.php",
+            Self::Joomla => "configuration.php",
+            Self::Drupal => "sites/default/settings.php",
+        }
+    }
+}
+
+/// A real settings file is a few KiB; anything bigger is not one.
+const MAX_CONFIG_BYTES: u64 = 256 * 1024;
+
 const SCOPE: &str = "wordpress-migrate-import";
 const RECOVERY_DIR: &str = "wordpress-migrate";
 const MAX_DB_PASSWORD_BYTES: usize = 256;
@@ -81,12 +115,17 @@ struct Plan {
     db_name: String,
     db_user: String,
     db_password: String,
+    #[serde(default)]
+    application: Option<String>,
 }
 
 #[derive(Clone)]
 pub struct Request {
     manifest: Manifest,
-    source_domain: Domain,
+    application: Application,
+    /// Only WordPress knows its old address (the dump holds it); `None` for
+    /// the others, which have nothing to search and replace.
+    source_domain: Option<Domain>,
     dest_container: ContainerName,
     dest_root: PathBuf,
     dest_uid: u32,
@@ -146,8 +185,17 @@ impl Request {
         {
             return Err(RequestError);
         }
+        let application = Application::parse(plan.application.as_deref()).ok_or(RequestError)?;
+        let source_domain = if application == Application::Wordpress {
+            Some(Domain::parse(&manifest.source_domain).map_err(|_| RequestError)?)
+        } else if manifest.source_domain.is_empty() {
+            None
+        } else {
+            return Err(RequestError);
+        };
         Ok(Self {
-            source_domain: Domain::parse(&manifest.source_domain).map_err(|_| RequestError)?,
+            application,
+            source_domain,
             manifest,
             dest_container: ContainerName::parse(&plan.dest_container).map_err(|_| RequestError)?,
             dest_root,
@@ -210,6 +258,8 @@ pub enum Error {
     /// The manifest is over the migration limits.
     ManifestOverLimit,
     UnsafeTarget,
+    /// The settings file is not in the plain shape the engine edits.
+    UnsupportedSettings,
     Extract(ExtractError),
     ResourceBusy,
     RecoveryRequired,
@@ -267,6 +317,12 @@ impl Error {
             Self::Extract(_) => (
                 ErrorCode::InvalidInput,
                 "the files archive is corrupt; the destination was restored".into(),
+            ),
+            Self::UnsupportedSettings => (
+                ErrorCode::InvalidInput,
+                "the site's settings file is not in a shape the import can rewrite; \
+                 nothing was changed"
+                    .into(),
             ),
             Self::RecoveryRequired => (
                 ErrorCode::Conflict,
@@ -572,27 +628,33 @@ fn import_with_recovery(
         )
         .map_err(Error::Extract)?;
 
-        // A symlinked wp-config.php would let `wp config set` write elsewhere.
-        if !fs::symlink_metadata(absolute.join("wp-config.php"))
+        // A symlinked settings file would let the edit write elsewhere.
+        let config = absolute.join(req.application.config_file());
+        if !fs::symlink_metadata(&config)
             .map_err(|_| Error::UnsafeTarget)?
             .is_file()
         {
             return Err(Error::UnsafeTarget);
         }
-        repair_tree(&absolute, req.dest_uid, req.dest_gid, &[]).map_err(Error::Io)?;
-        for (key, value) in [
-            ("DB_NAME", req.db_name.as_str()),
-            ("DB_USER", req.db_user.as_str()),
-            ("DB_PASSWORD", req.db_password.as_str()),
-            ("DB_HOST", req.db_host.as_str()),
-        ] {
-            // WP-CLI reads the value from stdin, keeping credentials out of argv.
-            critical(process::run_with_stdin_bytes(
-                &wp(ctx, req).args(["config", "set", key, "--type=constant", "--prompt"]),
-                format!("{value}\n").as_bytes(),
-                &step_limits(),
-                cancel,
-            ))?;
+        if req.application == Application::Wordpress {
+            repair_tree(&absolute, req.dest_uid, req.dest_gid, &[]).map_err(Error::Io)?;
+            for (key, value) in [
+                ("DB_NAME", req.db_name.as_str()),
+                ("DB_USER", req.db_user.as_str()),
+                ("DB_PASSWORD", req.db_password.as_str()),
+                ("DB_HOST", req.db_host.as_str()),
+            ] {
+                // WP-CLI reads the value from stdin, keeping credentials out of argv.
+                critical(process::run_with_stdin_bytes(
+                    &wp(ctx, req).args(["config", "set", key, "--type=constant", "--prompt"]),
+                    format!("{value}\n").as_bytes(),
+                    &step_limits(),
+                    cancel,
+                ))?;
+            }
+        } else {
+            rewrite_settings(req, &absolute, &config)?;
+            repair_tree(&absolute, req.dest_uid, req.dest_gid, &[]).map_err(Error::Io)?;
         }
 
         database_mutated = true; // Even a failed import may have changed tables.
@@ -618,11 +680,15 @@ fn import_with_recovery(
         crate::failpoint::hit("migrate-import.after-db");
         verify_database_identity(ctx, req)?;
 
-        if req.source_domain.as_str() != req.dest_domain.as_str() {
+        if let Some(source) = req
+            .source_domain
+            .as_ref()
+            .filter(|source| source.as_str() != req.dest_domain.as_str())
+        {
             critical(process::run(
                 &wp(ctx, req).args([
                     "search-replace",
-                    req.source_domain.as_str(),
+                    source.as_str(),
                     req.dest_domain.as_str(),
                     "--all-tables",
                     "--report-changed-only",
@@ -631,11 +697,7 @@ fn import_with_recovery(
                 cancel,
             ))?;
         }
-        critical(process::run(
-            &wp(ctx, req).args(["core", "is-installed"]),
-            &step_limits(),
-            cancel,
-        ))?;
+        probe(ctx, req, &absolute, cancel)?;
         verify_database_identity(ctx, req)?;
         Ok(())
     })();
@@ -662,6 +724,116 @@ fn import_with_recovery(
         return Err(error);
     }
     Ok(summary)
+}
+
+/// Points the extracted settings file at this site's database. The engine
+/// edits the file itself, as `joomla.clone` and `drupal.clone` do: only the
+/// listed values, nothing evaluated, a file that is not in the plain shape
+/// Joomla or Drupal writes fails closed.
+fn rewrite_settings(req: &Request, absolute: &Path, config: &Path) -> Result<(), Error> {
+    use std::io::Write;
+    let meta = fs::symlink_metadata(config).map_err(|_| Error::UnsafeTarget)?;
+    if !meta.is_file() || meta.len() > MAX_CONFIG_BYTES {
+        return Err(Error::UnsafeTarget);
+    }
+    let text = fs::read_to_string(config).map_err(|_| Error::UnsafeTarget)?;
+    let rewritten = match req.application {
+        Application::Joomla => crate::joomla_clone::rewrite_for_import(
+            &text,
+            req.db_name.as_str(),
+            req.db_user.as_str(),
+            &req.db_password,
+            req.db_host.as_str(),
+            absolute,
+        )
+        .map_err(|_| Error::UnsupportedSettings)?,
+        Application::Drupal => crate::drupal_clone::import_settings(
+            &text,
+            req.db_name.as_str(),
+            req.db_user.as_str(),
+            &req.db_password,
+            req.db_host.as_str(),
+            req.dest_domain.as_str(),
+        )
+        .map_err(|_| Error::UnsupportedSettings)?,
+        Application::Wordpress => return Ok(()),
+    };
+    // A temporary file and a rename: a crash never leaves half a file, and the
+    // rename replaces the name, never a symlink target.
+    let temp = config.with_file_name(".wcp-import-settings");
+    let _ = fs::remove_file(&temp);
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temp)
+        .map_err(Error::Io)?;
+    file.write_all(rewritten.as_bytes()).map_err(Error::Io)?;
+    file.sync_all().map_err(Error::Io)?;
+    fs::set_permissions(&temp, meta.permissions()).map_err(Error::Io)?;
+    fs::rename(&temp, config).map_err(Error::Io)
+}
+
+/// The site must answer as itself before the import commits: WordPress is
+/// installed, Joomla's console lists its extensions from the imported
+/// database, Drupal's Drush connects to it and bootstraps.
+fn probe(
+    ctx: &Context<'_>,
+    req: &Request,
+    absolute: &Path,
+    cancel: &CancellationToken,
+) -> Result<(), Error> {
+    match req.application {
+        Application::Wordpress => critical(process::run(
+            &wp(ctx, req).args(["core", "is-installed"]),
+            &step_limits(),
+            cancel,
+        )),
+        Application::Joomla => critical(process::run(
+            &ProcessRequest::new(ctx.docker_program).args([
+                "exec".to_owned(),
+                "--user".into(),
+                format!("{}:{}", req.dest_uid, req.dest_gid),
+                "--workdir".into(),
+                absolute.display().to_string(),
+                req.dest_container.as_str().into(),
+                "php".into(),
+                "cli/joomla.php".into(),
+                "extension:list".into(),
+                "--no-ansi".into(),
+                "--no-interaction".into(),
+            ]),
+            &step_limits(),
+            cancel,
+        )),
+        Application::Drupal => {
+            let argv = crate::drupal_clone::drush_argv(
+                &req.dest_container,
+                req.dest_uid,
+                req.dest_gid,
+                &req.dest_root,
+                &req.dest_root,
+                &[
+                    "status",
+                    crate::drupal_clone::STATUS_FIELDS,
+                    "--format=json",
+                ],
+            );
+            let output = process::run(
+                &ProcessRequest::new(ctx.docker_program).args(argv),
+                &step_limits(),
+                cancel,
+            )
+            .map_err(Error::Run)?;
+            if let Some(code) = process::error_code(&output.termination) {
+                return Err(Error::Rejected(code));
+            }
+            if crate::drupal_clone::status_is_healthy(&output.stdout.bytes, req.db_name.as_str()) {
+                Ok(())
+            } else {
+                Err(Error::Rejected(ErrorCode::Internal))
+            }
+        }
+    }
 }
 
 /// Replays the `--add-drop-database` snapshot, which recreates the database
@@ -882,6 +1054,7 @@ mod tests {
                      *mariadb-dump*) echo '-- snapshot of target' ;;\n\
                      *' mariadb -uroot'*) cat >> '{base}/imported.sql' ;;\n\
                      *'config set'*) cat >> '{base}/stdin.log' ;;\n\
+                     *'--format=json'*) echo '{{\"db-name\":\"wp_dest\",\"db-driver\":\"mysql\",\"db-hostname\":\"mariadb\",\"db-status\":\"Connected\",\"bootstrap\":\"Successful\"}}' ;;\n\
                      esac\nexit 0\n"
                 ),
             )
@@ -982,6 +1155,28 @@ mod tests {
             Request::parse(&plan.to_string(), id, key).unwrap()
         }
 
+        /// A request for another application: no old address, its own settings.
+        fn request_for(&self, application: &str, manifest: &Manifest, id: &str) -> Request {
+            let mut manifest = manifest.clone();
+            manifest.source_domain.clear();
+            let plan = serde_json::json!({
+                "manifest": manifest,
+                "application": application,
+                "destContainer": "wcp-runtime-fp1-php83-1",
+                "destRoot": self.site(),
+                "destUid": self.uid,
+                "destGid": self.gid,
+                "destDomain": "dest.test",
+                "mariadbContainer": "wcp-mariadb-1",
+                "dbHost": "mariadb",
+                "dbRootPassword": ROOT_PW,
+                "dbName": "wp_dest",
+                "dbUser": "wp_dest_user",
+                "dbPassword": DB_PW,
+            });
+            Request::parse(&plan.to_string(), id, Some("im-app")).unwrap()
+        }
+
         fn existing_site(&self) {
             fs::create_dir(self.site()).unwrap();
             fs::write(self.site().join("index.php"), "<?php echo 'old';").unwrap();
@@ -1079,6 +1274,125 @@ mod tests {
         let replayed = run(&fixture, &fixture.request(&manifest, ID, Some("im-1"))).unwrap();
         assert_eq!(replayed.recovery_id, ID);
         assert_eq!(fixture.calls().len(), before);
+    }
+
+    const JOOMLA_CONFIG: &str = "<?php\nclass JConfig {\n\tpublic $dbtype = 'mysqli';\n\
+        \tpublic $host = 'oldhost';\n\tpublic $user = 'olduser';\n\tpublic $password = 'oldpass';\n\
+        \tpublic $db = 'olddb';\n\tpublic $log_path = '/old/administrator/logs';\n\
+        \tpublic $tmp_path = '/old/tmp';\n\tpublic $live_site = 'https://old.test';\n}\n";
+
+    #[test]
+    fn imports_a_joomla_backup_with_its_own_settings_and_console_probe() {
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let fixture = Fixture::new();
+        let manifest = fixture.stage(ID, |src| {
+            fs::write(src.join("configuration.php"), JOOMLA_CONFIG).unwrap();
+        });
+        run(&fixture, &fixture.request_for("joomla", &manifest, ID)).unwrap();
+        let config = fs::read_to_string(fixture.site().join("configuration.php")).unwrap();
+        for line in [
+            "public $db = 'wp_dest';",
+            "public $user = 'wp_dest_user';",
+            "public $host = 'mariadb';",
+            "public $live_site = '';",
+        ] {
+            assert!(config.contains(line), "{line} missing in {config}");
+        }
+        assert!(config.contains(&format!(
+            "public $log_path = '{}/administrator/logs';",
+            fixture.site().display()
+        )));
+        assert!(config.contains(DB_PW) && !config.contains("oldpass"));
+        let calls = fixture.calls().join("\n");
+        assert!(calls.contains("php cli/joomla.php extension:list"));
+        assert!(!calls.contains("search-replace") && !calls.contains("config set"));
+        assert_eq!(
+            fs::read_to_string(fixture.base.join("imported.sql")).unwrap(),
+            "CREATE TABLE wp_posts (id int);\n"
+        );
+    }
+
+    #[test]
+    fn imports_a_drupal_backup_and_requires_a_healthy_drush() {
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let fixture = Fixture::new();
+        let manifest = fixture.stage(ID, |src| {
+            fs::create_dir_all(src.join("sites/default")).unwrap();
+            fs::write(
+                src.join("sites/default/settings.php"),
+                "<?php\n$settings['hash_salt'] = 'keep';\n",
+            )
+            .unwrap();
+        });
+        run(&fixture, &fixture.request_for("drupal", &manifest, ID)).unwrap();
+        let settings =
+            fs::read_to_string(fixture.site().join("sites/default/settings.php")).unwrap();
+        assert!(settings.contains("BEGIN wcp backup import"));
+        assert!(settings.contains("['database'] = 'wp_dest';"));
+        assert!(settings.contains(r"^dest\\.test$"));
+        assert!(settings.contains("'keep'"), "the file's own salt stays");
+        let calls = fixture.calls().join("\n");
+        assert!(calls.contains("status --fields=db-name"));
+        assert!(!calls.contains("search-replace"));
+    }
+
+    #[test]
+    fn a_settings_file_the_engine_cannot_rewrite_restores_everything() {
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let fixture = Fixture::new();
+        fixture.existing_site();
+        let manifest = fixture.stage(ID, |src| {
+            // No `$db` line: not the plain shape Joomla writes.
+            fs::write(
+                src.join("configuration.php"),
+                JOOMLA_CONFIG.replace("\tpublic $db = 'olddb';\n", ""),
+            )
+            .unwrap();
+        });
+        let error = run(&fixture, &fixture.request_for("joomla", &manifest, ID)).unwrap_err();
+        assert!(matches!(error, Error::UnsupportedSettings));
+        assert_eq!(
+            fs::read_to_string(fixture.site().join("index.php")).unwrap(),
+            "<?php echo 'old';"
+        );
+        assert!(!fixture.pending());
+        assert!(
+            !fixture.base.join("imported.sql").exists(),
+            "no dump was imported"
+        );
+    }
+
+    #[test]
+    fn the_application_must_be_known_and_only_wordpress_has_an_old_address() {
+        let fixture = Fixture::new();
+        let manifest = fixture.stage(ID, |_| {});
+        let plan = |application: serde_json::Value, source: &str| {
+            let mut manifest = manifest.clone();
+            manifest.source_domain = source.into();
+            serde_json::json!({
+                "manifest": manifest, "application": application,
+                "destContainer": "wcp-runtime-fp1-php83-1", "destRoot": fixture.site(),
+                "destUid": 1, "destGid": 1, "destDomain": "dest.test",
+                "mariadbContainer": "wcp-mariadb-1", "dbHost": "mariadb",
+                "dbRootPassword": ROOT_PW, "dbName": "wp_dest",
+                "dbUser": "wp_dest_user", "dbPassword": DB_PW,
+            })
+            .to_string()
+        };
+        for (application, source, ok) in [
+            (serde_json::json!("wordpress"), "old.test", true),
+            (serde_json::json!("wordpress"), "", false),
+            (serde_json::json!("joomla"), "", true),
+            (serde_json::json!("joomla"), "old.test", false),
+            (serde_json::json!("nextcloud"), "", false),
+            (serde_json::json!("../x"), "", false),
+        ] {
+            assert_eq!(
+                Request::parse(&plan(application.clone(), source), ID, None).is_ok(),
+                ok,
+                "{application} {source:?}"
+            );
+        }
     }
 
     #[test]

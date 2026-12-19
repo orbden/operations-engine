@@ -2254,9 +2254,26 @@ dump (a `<prefix>blogs` table) is refused. Failures are `invalid_input` with the
 reason in the message; a missing, group-readable, linked or foreign-owned file is
 `invalid_input` too.
 
-The result feeds the importer of that application; today only
-`wordpress.migrateImport` exists, and its manifest is this result with
-`wordpressVersion` for `applicationVersion` and `exportId` for `inspectionId`.
+The result feeds `wordpress.migrateImport`. Despite its name, that operation
+takes an optional `application` in its plan (`wordpress`, the default, `joomla`
+or `drupal`; `capabilities` lists them as `backupImportApplications`). Its
+manifest is this result with `wordpressVersion` for `applicationVersion` and
+`exportId` for `inspectionId`; `sourceDomain` is the old address for WordPress
+and must be empty for the others. The import is the same for all of them
+(snapshot of the target database, the old directory moved aside, bounded
+extraction, the dump, rollback on any failure); only the settings step and the
+final probe differ:
+
+| Application | Settings step | Probe before commit |
+| --- | --- | --- |
+| `wordpress` | `wp config set` for `DB_NAME`, `DB_USER`, `DB_PASSWORD`, `DB_HOST`, then `search-replace` of the old address | `wp core is-installed` |
+| `joomla` | the engine edits `configuration.php` (`db`, `user`, `password`, `host`, and the log, tmp and cache paths under the new root; a non-empty `live_site` is cleared) | `php cli/joomla.php extension:list` |
+| `drupal` | an override block appended to `sites/default/settings.php` (database, trusted host pattern of the new address); a file that closes PHP with `?>` is refused | `drush status`: the new database, connected, bootstrapped |
+
+A settings file that is not in the plain shape fails closed with
+`invalid_input` and the site is restored. Nextcloud is recognised by
+`site.inspectBackup` but not imported: its user files live outside the site
+tree, so a backup of the tree alone would give a site without its data.
 
 ## `site.create` and `site.recoverCreate`
 
