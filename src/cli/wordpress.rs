@@ -159,6 +159,16 @@ pub enum WordpressCommand {
         #[arg(long = "idempotency-key")]
         idempotency_key: Option<String>,
     },
+    /// Write a site's Valkey login (`WP_REDIS_*`) to wp-config.php, or with
+    /// `"check": true` in the request only report which of them exist.
+    SetValkeyAccess {
+        #[arg(long = "request-file")]
+        request_file: PathBuf,
+        #[arg(long = "request-id")]
+        request_id: String,
+        #[arg(long = "idempotency-key")]
+        idempotency_key: Option<String>,
+    },
     /// Install WP Mail SMTP and atomically write its relay constants to
     /// wp-config.php; the password arrives only in the root-owned request.
     SetSmtpRelay {
@@ -189,6 +199,7 @@ impl WordpressCommand {
             Self::DropTables { .. } => "wordpress.dropTables",
             Self::BoundedAction { .. } => "wordpress.boundedAction",
             Self::SetSmtpRelay { .. } => "wordpress.setSmtpRelay",
+            Self::SetValkeyAccess { .. } => "wordpress.setValkeyAccess",
             Self::RotateDebugLog { .. } => "wordpress.rotateDebugLog",
         }
     }
