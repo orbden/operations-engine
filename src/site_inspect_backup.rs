@@ -45,6 +45,10 @@ pub const SCHEMA_VERSION: u32 = 1;
 const KEEP_BYTES: usize = 4096;
 const MAX_SITEURL_BYTES: usize = 2048;
 const MAX_PREFIX_BYTES: usize = 64;
+/// A real database has a handful of tables of the kinds kept; a hostile dump
+/// could name millions.
+const MAX_TABLES: usize = 1000;
+const MAX_TABLE_NAME_BYTES: usize = MAX_PREFIX_BYTES + 16;
 const MAX_CONFIG_PEEK_BYTES: u64 = 64 * 1024;
 
 /// One supported application: the files that identify its tree at the archive
@@ -234,6 +238,7 @@ fn open_artifact(
 #[derive(Default)]
 struct DumpFacts {
     tables: Vec<String>,
+    too_many_tables: bool,
     site_url: Option<String>,
     database: Option<String>,
     uncompressed: u64,
@@ -262,7 +267,12 @@ impl DumpFacts {
         let mut at = 0;
         while let Some((name, end)) = quoted_after(window, b"CREATE TABLE `", at) {
             at = end;
-            if wanted_table(name) && !self.tables.iter().any(|known| known == name) {
+            if !wanted_table(name) || self.tables.iter().any(|known| known == name) {
+                continue;
+            }
+            if name.len() > MAX_TABLE_NAME_BYTES || self.tables.len() >= MAX_TABLES {
+                self.too_many_tables = true;
+            } else {
                 self.tables.push(name.to_owned());
             }
         }
@@ -308,6 +318,11 @@ fn scan_dump(file: fs::File) -> Result<DumpFacts, Error> {
         }
         window.extend_from_slice(&chunk[..read]);
         facts.read(&window);
+        if facts.too_many_tables {
+            return Err(Error::NotImportable(
+                "the dump names too many or too long tables of the kinds the importers use",
+            ));
+        }
         if window.len() > KEEP_BYTES {
             window.drain(..window.len() - KEEP_BYTES);
         }
@@ -692,6 +707,19 @@ mod tests {
             &Fixture::new(&dump("wp_", "https://a.test"), &both),
             "more than one",
         );
+    }
+
+    #[test]
+    fn a_dump_naming_endless_tables_is_refused_not_buffered() {
+        let mut text = Vec::new();
+        for index in 0..=MAX_TABLES {
+            text.extend_from_slice(
+                format!("CREATE TABLE `t{index}_options` (a int);\n").as_bytes(),
+            );
+        }
+        refused(&Fixture::new(&text, &site_tar()), "too many");
+        let long = format!("CREATE TABLE `{}options` (a int);\n", "x".repeat(200));
+        refused(&Fixture::new(long.as_bytes(), &site_tar()), "too many");
     }
 
     #[test]
