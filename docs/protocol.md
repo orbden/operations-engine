@@ -1392,6 +1392,33 @@ the previous compose file and image and reports it as such; a restored runtime i
 so the advisory stays unresolved and `security.affected` says so. The result and the transaction
 hold image references and the fix id only.
 
+## `security.setAutomatic`, `security.runAutomatic`, `security.automaticStatus`
+
+Automatic application of the accepted security fixes, by the engine, at one daily time of the server.
+Off by default.
+
+`security set-automatic --request-file <file> --request-id <id>`: the root-owned request file is
+`{"enabled","hour","minute","confirm"}` (server local time; unknown keys are refused). Switching on needs
+`confirm` exactly `AUTOMATIC SECURITY UPDATES` and the feed policy `checkOnly` (otherwise it is refused
+with `conflict`: without the policy no feed is ever accepted). It stores the setting root-only at
+`/etc/wcp/security-automatic.json` and writes or removes the fixed systemd units
+`wcp-security-automatic.service` and `.timer` (`OnCalendar` at the given time; the result's `timer` is
+`installed`, `removed` or `unavailable`). A new confirmation clears every block.
+
+`security run-automatic --request-id <id>` (started by the timer): when the setting is on, the accepted feed is
+fresh and the policy is `checkOnly`, every `php-runtime` runtime the feed names as affected (judged from the
+running image's digests, as `security.affected` does) goes through the same replacement as
+`security.dockerImageReplace` (health wait, previous image restored on failure), with the image taken from the
+accepted rule, never from a caller. Nothing else is updated. A runtime whose state is unknown or that is already
+patched is not touched. A fix that fails is recorded with the engine's short reason and blocked: the next run
+skips it until the mode is confirmed again. A failure is also posted to the webhook channels of
+`/root/.wcp/notify.conf`. The result is `{atUnixSecs, results:[{service, fixId, outcome, message?}]}` with
+`outcome` one of `updated`, `alreadyCurrent`, `skipped`, `failed`; without a fresh feed the single result is
+`skipped`.
+
+`security automatic-status` (read-only): `{configured, automatic, timerInstalled}` with the stored setting, its
+blocks and the last run.
+
 ## `security.baselineCapture`, `security.baselineCompare`, `security.baselineAccept`, `security.baselinePrune`
 
 PHP code baseline: a SHA-256 map (relative path to hash, nothing else) of the
