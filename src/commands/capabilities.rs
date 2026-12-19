@@ -66,6 +66,8 @@ struct Features {
     /// `security.affected` matches carry the rule's replacement image, digest
     /// and platforms, and `security.dockerImageReplace` exists.
     security_image_replace: bool,
+    /// `wordpress.cleanup` knows `revisionsKeep` and `preview` (with `keep`).
+    wordpress_cleanup_keep: bool,
 }
 
 #[derive(Serialize)]
@@ -369,6 +371,7 @@ pub fn run() -> Result<Response, ResponseBuildError> {
                 admin_paths: admin_paths_catalog(),
                 admin_paths_combined: true,
                 security_image_replace: true,
+                wordpress_cleanup_keep: true,
             },
         },
     )
