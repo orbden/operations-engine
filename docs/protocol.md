@@ -736,6 +736,11 @@ metadata goes with them), and `preview` reads and changes nothing: it prints one
 `keep`, `revisions` (all), `revisionsOver` (how many `revisionsKeep` with this `keep` would delete),
 `transients` and `transientBytes` (non-timeout transient options, site transients included) and
 `expiredTransients`. `features.wordpressCleanupKeep` tells a client the engine knows both.
+`revisionsKeep` first dumps the database (`wp db export`) to a new 0600 file
+`/root/db-backups/wordpress-cleanup/<nanoseconds>-<pid>.sql` and appends
+`Database backup: <path>` to its output; if the dump fails nothing is deleted
+and the operation fails with `SUBPROCESS_FAILED`. `features.wordpressCleanupSnapshot`
+tells a client the engine does this.
 
 ## `wordpress.install`
 

@@ -121,6 +121,67 @@ impl Request {
     pub fn root(&self) -> &std::path::Path {
         &self.root
     }
+
+    /// Actions that delete rows the site cannot get back are preceded by a
+    /// database dump (`snapshot`); a failed dump stops them.
+    pub fn needs_snapshot(&self) -> bool {
+        matches!(self.action, Action::RevisionsKeep(_))
+    }
+}
+
+/// Dumps the site database with WP-CLI into a new root-only file under
+/// `wordpress-cleanup/` in the backup root and returns its path relative to
+/// that root. The dump holds the whole database (user password hashes
+/// included), hence mode 0600. A failed dump leaves no file.
+#[cfg(unix)]
+pub fn snapshot(
+    request: &Request,
+    docker: &str,
+    backups: &crate::filesystem::ManagedRoot,
+    stamp: u128,
+) -> Result<String, ExecuteError> {
+    use crate::site::SiteRelativePath;
+    let dir = SiteRelativePath::parse("wordpress-cleanup").map_err(|_| ExecuteError::Snapshot)?;
+    backups
+        .create_dir_all(&dir)
+        .map_err(|_| ExecuteError::Snapshot)?;
+    let relative = format!("wordpress-cleanup/{stamp}-{}.sql", std::process::id());
+    let path = SiteRelativePath::parse(&relative).map_err(|_| ExecuteError::Snapshot)?;
+    let file = backups
+        .create_new_file_with_mode(&path, 0o600)
+        .map_err(|_| ExecuteError::Snapshot)?;
+    let args = [
+        "exec".to_owned(),
+        "-i".to_owned(),
+        "--user".to_owned(),
+        format!("{}:{}", request.uid, request.gid),
+        request.container.as_str().to_owned(),
+        "wp".to_owned(),
+        format!("--path={}", request.root.display()),
+        "--allow-root".to_owned(),
+        "db".to_owned(),
+        "export".to_owned(),
+        "-".to_owned(),
+    ];
+    let done = process::run_with_stdout_file(
+        &ProcessRequest::new(docker).args(args),
+        file,
+        &ProcessLimits {
+            timeout: Duration::from_secs(1800),
+            max_stdout_bytes: 0,
+            max_stderr_bytes: 64 * 1024,
+        },
+        &CancellationToken::default(),
+    );
+    let ok = matches!(
+        done.as_ref().map(|o| &o.termination),
+        Ok(ProcessTermination::Exited { success: true, .. })
+    );
+    if !ok {
+        let _ = backups.remove_file(&path);
+        return Err(ExecuteError::Snapshot);
+    }
+    Ok(relative)
 }
 
 #[derive(Debug, serde::Serialize)]
@@ -134,10 +195,16 @@ pub enum ExecuteError {
     Rejected(SubprocessDiagnostics),
     TooLarge,
     InvalidUtf8,
+    /// The database dump before a deleting action failed; nothing was deleted.
+    Snapshot,
 }
 impl ExecuteError {
     pub fn protocol(&self) -> (ErrorCode, &'static str) {
         match self {
+            Self::Snapshot => (
+                ErrorCode::SubprocessFailed,
+                "could not back up the database first; nothing was deleted",
+            ),
             Self::Run(e) => (
                 process::spawn_error_code(e),
                 "could not run WordPress cleanup",
@@ -283,5 +350,62 @@ mod tests {
         assert!(preview.contains("wp_json_encode"), "{preview}");
         // Nothing else is a variable part of the script.
         assert_eq!(Action::Revisions.php(), Action::Revisions.fixed_php());
+    }
+
+    #[cfg(unix)]
+    fn backups(dir: &tempfile::TempDir) -> crate::filesystem::ManagedRoot {
+        crate::filesystem::ManagedRoot::open(&crate::site::TrustedRoot::parse(dir.path()).unwrap())
+            .unwrap()
+    }
+
+    #[cfg(unix)]
+    fn fake_docker(dir: &tempfile::TempDir, body: &str) -> String {
+        let script = dir.path().join("fake-docker");
+        fs::write(&script, format!("#!/bin/sh\n{body}\n")).unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        script.to_str().unwrap().to_owned()
+    }
+
+    #[test]
+    fn only_the_deleting_revision_trim_needs_a_snapshot() {
+        let needs = |action: &str, keep: &str| {
+            Request::parse(&plan(action, keep))
+                .unwrap()
+                .needs_snapshot()
+        };
+        assert!(needs("revisionsKeep", r#","keep":5"#));
+        assert!(!needs("preview", r#","keep":5"#));
+        assert!(!needs("wc_sessions", ""));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_snapshot_is_a_root_only_file_with_the_dump() {
+        let tools = tempfile::tempdir().unwrap();
+        let store = tempfile::tempdir().unwrap();
+        let docker = fake_docker(&tools, "echo 'CREATE TABLE t;'");
+        let request = Request::parse(&plan("revisionsKeep", r#","keep":5"#)).unwrap();
+        let relative = snapshot(&request, &docker, &backups(&store), 42).unwrap();
+        let path = store.path().join(&relative);
+        assert_eq!(fs::read_to_string(&path).unwrap(), "CREATE TABLE t;\n");
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_dump_leaves_no_file_and_is_an_error() {
+        let tools = tempfile::tempdir().unwrap();
+        let store = tempfile::tempdir().unwrap();
+        let docker = fake_docker(&tools, "echo partial; exit 1");
+        let request = Request::parse(&plan("revisionsKeep", r#","keep":5"#)).unwrap();
+        let result = snapshot(&request, &docker, &backups(&store), 43);
+        assert!(matches!(result, Err(ExecuteError::Snapshot)));
+        let left: Vec<_> = fs::read_dir(store.path().join("wordpress-cleanup"))
+            .unwrap()
+            .collect();
+        assert!(left.is_empty(), "{left:?}");
     }
 }
