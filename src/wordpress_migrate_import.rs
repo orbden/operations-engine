@@ -628,14 +628,10 @@ fn import_with_recovery(
         )
         .map_err(Error::Extract)?;
 
-        // A symlinked settings file would let the edit write elsewhere.
+        // A symlinked settings file, or a symlinked directory on the way to
+        // it, would let the edit read or write elsewhere.
         let config = absolute.join(req.application.config_file());
-        if !fs::symlink_metadata(&config)
-            .map_err(|_| Error::UnsafeTarget)?
-            .is_file()
-        {
-            return Err(Error::UnsafeTarget);
-        }
+        no_symlink_on_the_way(&absolute, req.application.config_file())?;
         if req.application == Application::Wordpress {
             repair_tree(&absolute, req.dest_uid, req.dest_gid, &[]).map_err(Error::Io)?;
             for (key, value) in [
@@ -724,6 +720,23 @@ fn import_with_recovery(
         return Err(error);
     }
     Ok(summary)
+}
+
+/// Every component of `relative` under `base` exists, is not a symlink, and
+/// only the last one is a regular file: the archive may hold links, and the
+/// engine reads and rewrites this file with its own privileges.
+fn no_symlink_on_the_way(base: &Path, relative: &str) -> Result<(), Error> {
+    let mut path = base.to_path_buf();
+    let mut parts = relative.split('/').peekable();
+    while let Some(part) = parts.next() {
+        path.push(part);
+        let meta = fs::symlink_metadata(&path).map_err(|_| Error::UnsafeTarget)?;
+        let last = parts.peek().is_none();
+        if (last && !meta.is_file()) || (!last && !meta.is_dir()) {
+            return Err(Error::UnsafeTarget);
+        }
+    }
+    Ok(())
 }
 
 /// Points the extracted settings file at this site's database. The engine
@@ -1360,6 +1373,28 @@ mod tests {
             !fixture.base.join("imported.sql").exists(),
             "no dump was imported"
         );
+    }
+
+    #[test]
+    fn a_symlinked_directory_on_the_way_to_the_settings_file_is_refused() {
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let fixture = Fixture::new();
+        fixture.existing_site();
+        let manifest = fixture.stage(ID, |src| {
+            // `sites/default` is a link to a directory that holds a settings
+            // file of its own: the edit must not follow it.
+            fs::create_dir_all(src.join("sites")).unwrap();
+            fs::create_dir_all(src.join("elsewhere")).unwrap();
+            fs::write(src.join("elsewhere/settings.php"), "<?php\n").unwrap();
+            symlink("../elsewhere", src.join("sites/default")).unwrap();
+        });
+        let error = run(&fixture, &fixture.request_for("drupal", &manifest, ID)).unwrap_err();
+        assert!(matches!(error, Error::UnsafeTarget));
+        assert_eq!(
+            fs::read_to_string(fixture.site().join("index.php")).unwrap(),
+            "<?php echo 'old';"
+        );
+        assert!(!fixture.pending());
     }
 
     #[test]
