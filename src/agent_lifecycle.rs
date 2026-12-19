@@ -602,7 +602,7 @@ mod tests {
         ),
         (
             "backup-agent",
-            "33c498f66741ec8236f29b0ffacff4a203b042622ce5555c53e46c158d190aaf",
+            "e672c1c28674e9b844a4d28e17b8706cd4bef7aad43e067f8652a8f09c0446e5",
         ),
         (
             "bruteforce-guard",
@@ -610,7 +610,7 @@ mod tests {
         ),
         (
             "backup-restore-drill",
-            "8de6fd7352d37933bd9e6672a66c231b7a09bbdc3fedc3c6afa7d4dff5c8626a",
+            "6abf1cc12aa91b1c4a20b3900853516aaea00747759d4d3bcdff6eb6acdb0639",
         ),
         (
             "error-log-digest",

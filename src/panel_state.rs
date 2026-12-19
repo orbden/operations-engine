@@ -450,7 +450,9 @@ impl NodeDeploy {
 
 impl SiteSettings {
     pub fn validate(&self) -> Result<(), Rejected> {
-        if !operational::valid_records(true, &self.operational_records) { return reject("Invalid site operational records"); }
+        if !operational::valid_records(true, &self.operational_records) {
+            return reject("Invalid site operational records");
+        }
         if self.domain != self.domain.to_ascii_lowercase() || !is_dns_name_or_ipv4(&self.domain) {
             return reject("domain must be a lowercase host name");
         }
@@ -516,7 +518,9 @@ fn bounded_json(value: &Value, depth: usize, nodes: &mut usize) -> Result<(), Re
 
 impl ServerSettings {
     pub fn validate(&self) -> Result<(), Rejected> {
-        if !operational::valid_records(false, &self.operational_records) { return reject("Invalid server operational records"); }
+        if !operational::valid_records(false, &self.operational_records) {
+            return reject("Invalid server operational records");
+        }
         let mut nodes = 0;
         for value in [&self.resource_alerts, &self.ai_policy]
             .into_iter()

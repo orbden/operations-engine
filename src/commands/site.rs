@@ -100,6 +100,7 @@ pub fn run(command: SiteCommand) -> Result<Response, ResponseBuildError> {
             archive_id,
             request_id,
         } => discard_archive(&kind, archive_id.as_deref(), &request_id),
+        SiteCommand::InspectBackup { request_id } => inspect_backup(&request_id),
         SiteCommand::Reconcile {
             request_id,
             request_file,
@@ -1543,6 +1544,40 @@ fn migrate_runtime(
             OPERATION,
             ErrorCode::UnsupportedPlatform,
             "site.migrateRuntime requires a Unix host",
+        ))
+    }
+}
+
+fn inspect_backup(request_id: &str) -> Result<Response, ResponseBuildError> {
+    use crate::site_inspect_backup::{self as inspect, OPERATION};
+    #[cfg(unix)]
+    {
+        let Ok(request) = inspect::Request::parse(request_id) else {
+            return Ok(Response::failure(
+                OPERATION,
+                ErrorCode::InvalidInput,
+                "request-id must be a canonical UUID",
+            ));
+        };
+        let context = inspect::Context {
+            artifact_dir: std::path::Path::new("/etc/operations-engine/staging"),
+            artifact_owner_uid: 0,
+        };
+        match inspect::inspect(&context, &request) {
+            Ok(result) => Response::success(OPERATION, result),
+            Err(error) => {
+                let (code, message) = error.protocol();
+                Ok(Response::failure(OPERATION, code, &message))
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = request_id;
+        Ok(Response::failure(
+            OPERATION,
+            ErrorCode::UnsupportedPlatform,
+            "site.inspectBackup requires a Unix host",
         ))
     }
 }

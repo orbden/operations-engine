@@ -2203,6 +2203,61 @@ name `backup.recoverConfig` for such records. With the `failpoints` feature,
 `WCP_FAILPOINT=backup.activate.afterFiles`, `backup.activate.beforeCrontab` and
 `backup.activate.afterCrontab` kill the activation at those points.
 
+## `site.inspectBackup`
+
+Reads a backup of a WordPress, Joomla, Drupal or Nextcloud site and says what it
+is. It changes nothing and takes no request file:
+
+```console
+ops-engine site inspect-backup --request-id <uuid>
+```
+
+The panel stages `<request id>.db.sql.gz` (a database dump) and
+`<request id>.files.tar.gz` (the site tree at the archive root) in
+`/etc/operations-engine/staging`, root-owned, mode `0600`, one link, and removes
+them itself afterwards. Both files are hashed; the dump is streamed through a
+bounded reader; the archive is walked by the same reader the importers extract
+with, so an escaping symlink, a hardlink, a device, an absolute or `..` path,
+more than 1,000,000 entries, 20 GiB of files or a 10 GiB dump is refused here
+and not after a site was created.
+
+Result:
+
+```json
+{
+  "application": "wordpress",
+  "schemaVersion": 1,
+  "inspectionId": "<request id>",
+  "sourceDomain": "old.example.com",
+  "databaseName": "old_db",
+  "tablePrefix": "wp_",
+  "applicationVersion": "6.7.1",
+  "database": {"file": "db.sql.gz", "bytes": 1, "sha256": "..."},
+  "databaseUncompressedBytes": 1,
+  "files": {"file": "files.tar.gz", "bytes": 1, "sha256": "..."},
+  "fileEntries": 1,
+  "fileContentBytes": 1,
+  "createdAtUnixSecs": 1
+}
+```
+
+`application` is the one whose version file and configuration file are both at
+the archive root (`wp-includes/version.php` and `wp-config.php`;
+`libraries/src/Version.php` and `configuration.php`; `core/lib/Drupal.php` and
+`sites/default/settings.php`; `version.php` and `config/config.php`). Zero or two
+matches are refused. The table prefix is the one of the shortest table of the
+application's kind in the dump (`options`, `extensions`, `key_value`,
+`appconfig`); Drupal may have none. `sourceDomain` is only read for WordPress
+(the `siteurl` row) and is `null` for the others: unknown, not "none".
+`databaseName` is `null` when the dump names no database. A WordPress multisite
+dump (a `<prefix>blogs` table) is refused. Failures are `invalid_input` with the
+reason in the message; a missing, group-readable, linked or foreign-owned file is
+`invalid_input` too.
+
+The result feeds the importer of that application; today only
+`wordpress.migrateImport` exists, and its manifest is this result with
+`wordpressVersion` for `applicationVersion` and `exportId` for `inspectionId`.
+
 ## `site.create` and `site.recoverCreate`
 
 `site create --request-file <root-owned JSON> --request-id <uuid>

@@ -63,19 +63,156 @@ impl From<io::Error> for ExtractError {
     }
 }
 
+/// What the reader does with each entry it accepts: `extract` writes it into a
+/// directory, `scan` only looks. The entry rules and the limits are the same.
+trait Sink {
+    fn dir(&mut self, name: &SiteRelativePath, mtime: Option<Mtime>) -> Result<(), ExtractError>;
+    /// Reads what it needs of `data`; the reader drains the rest.
+    fn file(
+        &mut self,
+        name: &SiteRelativePath,
+        mode: u32,
+        mtime: Option<Mtime>,
+        size: u64,
+        data: &mut dyn Read,
+    ) -> Result<(), ExtractError>;
+    fn symlink(&mut self, name: SiteRelativePath, target: PathBuf, mtime: Option<Mtime>);
+    fn finish(&mut self) -> Result<(), ExtractError>;
+}
+
+struct DestSink<'a> {
+    dest: &'a ManagedRoot,
+    dir_times: Vec<(SiteRelativePath, Mtime)>,
+    symlinks: Vec<(SiteRelativePath, PathBuf, Option<Mtime>)>,
+}
+
+impl Sink for DestSink<'_> {
+    fn dir(&mut self, name: &SiteRelativePath, mtime: Option<Mtime>) -> Result<(), ExtractError> {
+        self.dest.create_dir_all(name)?;
+        if let Some(time) = mtime {
+            self.dir_times.push((name.clone(), time));
+        }
+        Ok(())
+    }
+
+    fn file(
+        &mut self,
+        name: &SiteRelativePath,
+        mode: u32,
+        mtime: Option<Mtime>,
+        _size: u64,
+        data: &mut dyn Read,
+    ) -> Result<(), ExtractError> {
+        if let Some(parent) = parent_of(name) {
+            self.dest.create_dir_all(&parent)?;
+        }
+        let mut file = self.dest.create_new_file(name)?;
+        io::copy(data, &mut file)?;
+        self.dest.set_mode(name, mode)?;
+        if let Some((secs, nanos)) = mtime {
+            let _ = self.dest.set_modified_nofollow(name, secs, nanos);
+        }
+        Ok(())
+    }
+
+    fn symlink(&mut self, name: SiteRelativePath, target: PathBuf, mtime: Option<Mtime>) {
+        self.symlinks.push((name, target, mtime));
+    }
+
+    fn finish(&mut self) -> Result<(), ExtractError> {
+        for (link, target, mtime) in std::mem::take(&mut self.symlinks) {
+            if let Some(parent) = parent_of(&link) {
+                self.dest.create_dir_all(&parent)?;
+            }
+            self.dest.symlink_relative(&link, &target)?;
+            if let Some((secs, nanos)) = mtime {
+                let _ = self.dest.set_modified_nofollow(&link, secs, nanos);
+            }
+        }
+        // Deepest first: setting a child's time must not disturb its parent's.
+        for (dir, (secs, nanos)) in std::mem::take(&mut self.dir_times).into_iter().rev() {
+            let _ = self.dest.set_modified_nofollow(&dir, secs, nanos);
+        }
+        Ok(())
+    }
+}
+
+/// What [`scan`] kept of one wanted path: `None` when the file is not in the
+/// archive.
+pub type Found = Option<Vec<u8>>;
+
+/// Reads an archive without writing anything: the same entry rules and limits
+/// as [`extract`], so what a scan accepts, `extract` accepts. For each wanted
+/// path (from the archive root, with the most bytes to keep) the result holds
+/// `Some(content)` when that file is in the archive; the content is empty when
+/// the file is larger than the most bytes asked for.
+pub fn scan(
+    reader: impl Read,
+    limits: Limits,
+    wanted: &[(&str, u64)],
+) -> Result<(Summary, Vec<Found>), ExtractError> {
+    struct ScanSink<'a> {
+        wanted: &'a [(&'a str, u64)],
+        found: Vec<Found>,
+    }
+    impl Sink for ScanSink<'_> {
+        fn dir(&mut self, _: &SiteRelativePath, _: Option<Mtime>) -> Result<(), ExtractError> {
+            Ok(())
+        }
+        fn file(
+            &mut self,
+            name: &SiteRelativePath,
+            _: u32,
+            _: Option<Mtime>,
+            size: u64,
+            data: &mut dyn Read,
+        ) -> Result<(), ExtractError> {
+            if let Some(index) = self
+                .wanted
+                .iter()
+                .position(|(path, _)| name.as_path() == Path::new(path))
+            {
+                let mut content = Vec::new();
+                if size <= self.wanted[index].1 {
+                    data.read_to_end(&mut content)?;
+                }
+                self.found[index] = Some(content);
+            }
+            Ok(())
+        }
+        fn symlink(&mut self, _: SiteRelativePath, _: PathBuf, _: Option<Mtime>) {}
+        fn finish(&mut self) -> Result<(), ExtractError> {
+            Ok(())
+        }
+    }
+    let mut sink = ScanSink {
+        wanted,
+        found: vec![None; wanted.len()],
+    };
+    let summary = walk(reader, limits, &mut sink)?;
+    Ok((summary, sink.found))
+}
+
 pub fn extract(
     reader: impl Read,
     dest: &ManagedRoot,
     limits: Limits,
 ) -> Result<Summary, ExtractError> {
+    let mut sink = DestSink {
+        dest,
+        dir_times: Vec::new(),
+        symlinks: Vec::new(),
+    };
+    walk(reader, limits, &mut sink)
+}
+
+fn walk(reader: impl Read, limits: Limits, sink: &mut dyn Sink) -> Result<Summary, ExtractError> {
     let mut reader = reader;
     let mut summary = Summary::default();
     let mut long_name: Option<Vec<u8>> = None;
     let mut long_link: Option<Vec<u8>> = None;
     let mut pax_size: Option<u64> = None;
     let mut pax_mtime: Option<Mtime> = None;
-    let mut dir_times: Vec<(SiteRelativePath, Mtime)> = Vec::new();
-    let mut symlinks: Vec<(SiteRelativePath, PathBuf, Option<Mtime>)> = Vec::new();
     let mut header = [0u8; BLOCK];
 
     loop {
@@ -148,27 +285,22 @@ pub fn extract(
                 if summary.file_bytes > limits.max_file_bytes {
                     return Err(ExtractError::TooLarge);
                 }
-                if let Some(parent) = parent_of(&name) {
-                    dest.create_dir_all(&parent)?;
-                }
-                let mut file = dest.create_new_file(&name)?;
-                copy_exact(&mut reader, &mut file, size)?;
-                skip_padding(&mut reader, size)?;
                 let mode = parse_numeric(&header[100..108])? as u32 & 0o777;
-                dest.set_mode(&name, mode)?;
-                if let Some((secs, nanos)) = mtime {
-                    let _ = dest.set_modified_nofollow(&name, secs, nanos);
+                let mut data = (&mut reader).take(size);
+                sink.file(&name, mode, mtime, size, &mut data)?;
+                // What the sink left unread.
+                io::copy(&mut data, &mut io::sink())?;
+                if data.limit() != 0 {
+                    return Err(ExtractError::Corrupt("truncated entry data"));
                 }
+                skip_padding(&mut reader, size)?;
             }
             b'5' => {
                 if size != 0 {
                     return Err(ExtractError::Corrupt("a directory entry carries data"));
                 }
                 if let Some(name) = name {
-                    dest.create_dir_all(&name)?;
-                    if let Some(time) = mtime {
-                        dir_times.push((name, time));
-                    }
+                    sink.dir(&name, mtime)?;
                 }
             }
             b'2' => {
@@ -181,25 +313,13 @@ pub fn extract(
                 }
                 skip_data(&mut reader, size)?;
                 summary.symlinks += 1;
-                symlinks.push((name, target, mtime));
+                sink.symlink(name, target, mtime);
             }
             _ => return Err(ExtractError::Unsafe(display)),
         }
     }
 
-    for (link, target, mtime) in symlinks {
-        if let Some(parent) = parent_of(&link) {
-            dest.create_dir_all(&parent)?;
-        }
-        dest.symlink_relative(&link, &target)?;
-        if let Some((secs, nanos)) = mtime {
-            let _ = dest.set_modified_nofollow(&link, secs, nanos);
-        }
-    }
-    // Deepest first: setting a child's time must not disturb its parent's.
-    for (dir, (secs, nanos)) in dir_times.into_iter().rev() {
-        let _ = dest.set_modified_nofollow(&dir, secs, nanos);
-    }
+    sink.finish()?;
     Ok(summary)
 }
 
@@ -686,5 +806,30 @@ mod tests {
             fs::read_link(path.join("wp-content/alias.php")).unwrap(),
             Path::new("../index.php")
         );
+    }
+
+    #[test]
+    fn a_scan_counts_like_an_extract_and_refuses_what_it_refuses() {
+        let bytes = Archive::new()
+            .file("a/one.txt", b"hello")
+            .file("two.txt", b"world!")
+            .end();
+        let (extracted, ..) = run(&bytes);
+        let (summary, found) = scan(
+            &bytes[..],
+            LIMITS,
+            &[("two.txt", 100), ("a/one.txt", 2), ("none", 9)],
+        )
+        .unwrap();
+        assert_eq!(summary, extracted.unwrap());
+        // Present and small: the content; present and large: empty; absent: None.
+        assert_eq!(found, vec![Some(b"world!".to_vec()), Some(vec![]), None]);
+        let bad = Archive::new()
+            .entry("x", b'2', b"", 0o777, "../../etc")
+            .end();
+        assert!(matches!(
+            scan(&bad[..], LIMITS, &[]),
+            Err(ExtractError::Unsafe(_))
+        ));
     }
 }
