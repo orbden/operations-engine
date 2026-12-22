@@ -44,6 +44,9 @@ struct Features {
     /// project and report it in the result. Without this field the engine
     /// rejects the key.
     drupal_update_site: bool,
+    /// `drupal.cacheRebuild` accepts `site` (`{host, directory}`) for one site
+    /// of a multisite project. Without this field the engine rejects the key.
+    drupal_cache_rebuild_site: bool,
     /// `wordpress.rotateDebugLog` accepts `--compress` (gzip of the rotated
     /// copy). An engine without this field rejects the flag.
     debug_log_gzip: bool,
@@ -367,6 +370,7 @@ pub fn run() -> Result<Response, ResponseBuildError> {
                 drupal_update_db_safety: true,
                 drupal_watchdog_site: true,
                 drupal_update_site: true,
+                drupal_cache_rebuild_site: true,
                 debug_log_gzip: true,
                 backup_import_applications: &["wordpress", "joomla", "drupal"],
                 panel_state_backup_jobs: cfg!(unix),
