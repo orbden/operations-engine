@@ -20,6 +20,7 @@
 use crate::{
     db_restore::{ContainerName, RestoreRequestError},
     drupal_site,
+    drupal_update::composer_reason::ComposerReason,
     error::ErrorCode,
     filesystem::ManagedRoot,
     mutation::preflight,
@@ -293,7 +294,7 @@ pub enum Error {
     Rejected(SubprocessDiagnostics),
     /// The Composer step of `installDrush` failed. Kept apart from
     /// `Rejected` so the message names Composer, not Drush.
-    ComposerFailed(SubprocessDiagnostics),
+    ComposerFailed(SubprocessDiagnostics, ComposerReason),
     /// Composer added Drush but `drush --version` does not run.
     DrushDoesNotRun(SubprocessDiagnostics),
     /// Drupal did not report the maintenance mode that was just set.
@@ -376,13 +377,12 @@ impl Error {
                 subprocess_code(diagnostics),
                 format!("Drush reported an error{}", outcome_suffix(diagnostics)),
             ),
-            Self::ComposerFailed(diagnostics) => (
+            Self::ComposerFailed(diagnostics, reason) => (
                 subprocess_code(diagnostics),
                 format!(
-                    "Composer could not add drush/drush to the project{}. Likely causes: the project is \
-                     not writable by the site user, no network from the runtime \
-                     container, or a PHP or package conflict in composer.json. Run `composer require drush/drush` in the project \
-                     to see the exact reason",
+                    "Composer could not add drush/drush to the project (reason: {}): {}{}",
+                    reason.token(),
+                    reason.sentence(),
                     outcome_suffix(diagnostics)
                 ),
             ),
@@ -652,10 +652,9 @@ fn install_drush(
     let had_robo = composer_json_names(ctx, req, "consolidation/robo", cancel)?;
     let output = composer(ctx, req, &["require", "drush/drush"], cancel)?;
     if !exited_ok(&output) {
-        return Err(Error::ComposerFailed(SubprocessDiagnostics::from_output(
-            ctx.docker_program,
-            &output,
-        )));
+        let diagnostics = SubprocessDiagnostics::from_output(ctx.docker_program, &output);
+        let reason = ComposerReason::classify(&diagnostics, &output);
+        return Err(Error::ComposerFailed(diagnostics, reason));
     }
     // Prove the result works the way later operations will run it.
     let Some(mut failure) = drush_runs(ctx, req, cancel)? else {

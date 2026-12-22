@@ -827,10 +827,11 @@ fn a_failing_composer_step_is_reported_as_composer_with_its_exit_code_and_no_out
         &CancellationToken::default(),
     )
     .unwrap_err();
-    assert!(matches!(error, Error::ComposerFailed(_)), "{error:?}");
+    assert!(matches!(error, Error::ComposerFailed(..)), "{error:?}");
     let (code, message) = error.protocol();
     assert_eq!(code, ErrorCode::SubprocessFailed);
     assert!(message.starts_with("Composer could not add drush/drush"));
+    assert!(message.contains("(reason: "), "{message}");
     assert!(message.contains("(exit code 3)"), "{message}");
     assert!(
         !message.contains("SECRET"),
