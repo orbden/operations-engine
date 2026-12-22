@@ -549,12 +549,18 @@ fn tar_bundle(
     dir: &str,
     cancel: &CancellationToken,
 ) -> Result<(), Error> {
-    update_bundle::tar_bundle(ctx.backup_root, ctx.tar_program, req.root(), dir, cancel).map_err(
-        |error| match error {
-            update_bundle::TarError::Run(error) => Error::Run(error),
-            _ => Error::BundleFailed,
-        },
+    update_bundle::tar_bundle(
+        ctx.backup_root,
+        ctx.tar_program,
+        req.root(),
+        dir,
+        &[],
+        cancel,
     )
+    .map_err(|error| match error {
+        update_bundle::TarError::Run(error) => Error::Run(error),
+        _ => Error::BundleFailed,
+    })
 }
 
 /// Dumps the site database through the database container's own client,

@@ -27,26 +27,30 @@ fn rel(path: String) -> SiteRelativePath {
 }
 
 /// Streams `tar -czpf` of the directory `from` into `<dir>/files.tar.gz` of
-/// `backup_root` (a new file; an existing one is an error).
+/// `backup_root` (a new file; an existing one is an error). `exclude` are tar
+/// `--exclude` patterns for what the bundle must not hold.
 pub(crate) fn tar_bundle(
     backup_root: &ManagedRoot,
     tar_program: &str,
     from: &Path,
     dir: &str,
+    exclude: &[String],
     cancel: &CancellationToken,
 ) -> Result<(), TarError> {
     let file = backup_root
         .create_new_file(&rel(format!("{dir}/files.tar.gz")))
         .map_err(|_| TarError::Create)?;
     let output = process::run_with_stdout_file(
-        &ProcessRequest::new(tar_program).args([
-            "-C".to_owned(),
-            from.display().to_string(),
-            "-czpf".into(),
-            "-".into(),
-            "--numeric-owner".into(),
-            ".".into(),
-        ]),
+        &ProcessRequest::new(tar_program)
+            .args(exclude.iter().map(|pattern| format!("--exclude={pattern}")))
+            .args([
+                "-C".to_owned(),
+                from.display().to_string(),
+                "-czpf".into(),
+                "-".into(),
+                "--numeric-owner".into(),
+                ".".into(),
+            ]),
         file,
         &ProcessLimits {
             timeout: UPDATE_TIMEOUT,

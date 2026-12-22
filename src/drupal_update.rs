@@ -92,6 +92,10 @@ struct Plan {
     recovery_id: Option<String>,
     /// The one site of a multisite project this request is about.
     site: Option<SitePlan>,
+    /// `project`: every site of a multisite project, together.
+    scope: Option<String>,
+    /// With `scope`: only list the sites that would be updated.
+    plan_only: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -114,6 +118,10 @@ pub struct Request {
     packages: Vec<String>,
     recovery_id: Option<RequestId>,
     site: Option<SiteSelector>,
+    /// Update every site of a multisite project together.
+    project: bool,
+    /// List the sites of the project, change nothing.
+    plan_only: bool,
     /// The shared Drush/Composer request shape of `drupal_action`.
     base: drupal_action::Request,
     pub request_id: RequestId,
@@ -127,6 +135,7 @@ pub enum RequestError {
     InvalidRecoveryId,
     InvalidShape,
     InvalidSite,
+    InvalidScope,
     Base(drupal_action::RequestError),
 }
 
@@ -180,6 +189,17 @@ impl Request {
             ),
             _ => return Err(RequestError::InvalidShape),
         };
+        let project = match plan.scope.as_deref() {
+            None => false,
+            Some("project") => true,
+            Some(_) => return Err(RequestError::InvalidScope),
+        };
+        let plan_only = plan.plan_only.unwrap_or(false);
+        let scoped_wrongly =
+            (project || plan_only) && (kind == Kind::Restore || plan.site.is_some());
+        if scoped_wrongly || (plan_only && !project) {
+            return Err(RequestError::InvalidScope);
+        }
         let base_json = serde_json::json!({
             "container": plan.container,
             "projectRoot": plan.project_root,
@@ -212,6 +232,8 @@ impl Request {
             packages,
             recovery_id,
             site,
+            project,
+            plan_only,
             base,
             request_id: RequestId::parse(request_id)
                 .map_err(|_| RequestError::Base(drupal_action::RequestError::InvalidRequestId))?,
@@ -237,7 +259,7 @@ impl Request {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UpdateResult {
-    /// `updated`, `rolledBack` or (restore) `restored`.
+    /// `updated`, `rolledBack`, `planned` (a plan only) or (restore) `restored`.
     pub outcome: String,
     /// Request id of the update whose bundle holds the recovery data.
     pub recovery_id: String,
@@ -251,6 +273,10 @@ pub struct UpdateResult {
     /// The site of a multisite project this request was about.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub site: Option<UpdateSite>,
+    /// A project-wide update: every site that was (or, for `planned`, would
+    /// be) updated together.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sites: Vec<project::ProjectSite>,
     pub completed_at_unix_secs: u64,
 }
 
@@ -265,18 +291,6 @@ pub struct UpdateSite {
     pub affects_all_sites: bool,
     /// What the recovery bundle covers.
     pub recovery_scope: String,
-}
-
-const RECOVERY_SCOPE: &str = "all files of the project (shared code, every site's files) and the database of this site only; other sites' databases are not saved or restored";
-
-fn update_site(site: &drupal_watchdog::VerifiedSite) -> UpdateSite {
-    UpdateSite {
-        host: site.host.clone(),
-        directory: site.directory.clone(),
-        database: site.database.clone(),
-        affects_all_sites: true,
-        recovery_scope: RECOVERY_SCOPE.into(),
-    }
 }
 
 pub struct Context<'a> {
@@ -310,6 +324,13 @@ pub enum Error {
     Action(drupal_action::Error),
     Run(process::ProcessRunError),
     Multisite,
+    /// `scope: project` on a project with one site.
+    NotMultisite,
+    /// A multisite update names one site: refused, the whole project is updated.
+    UseProjectScope,
+    /// A `sites/<dir>` with a `settings.php` that `sites.php` does not map.
+    SiteNotMapped(String),
+    TooManySites,
     /// The named site could not be confirmed (see [`SiteError`]).
     Site(SiteError),
     /// The site's tables share a database through a prefix (or the prefix is
@@ -359,9 +380,39 @@ impl Error {
             ),
             Self::Multisite => (
                 ErrorCode::InvalidInput,
-                "this Drupal project is a multisite; name one site (host and directory) to update \
-                 it; nothing was changed"
+                "this Drupal project is a multisite; its code is shared, so update the whole \
+                 project (scope project); nothing was changed"
                     .into(),
+            ),
+            Self::UseProjectScope => (
+                ErrorCode::InvalidInput,
+                "the code of a multisite is shared by every site, so one site cannot be updated \
+                 alone; update the whole project (scope project); nothing was changed"
+                    .into(),
+            ),
+            Self::NotMultisite => (
+                ErrorCode::InvalidInput,
+                "this Drupal project has one site; update it without a scope; nothing was changed"
+                    .into(),
+            ),
+            Self::SiteNotMapped(dir) => (
+                ErrorCode::InvalidInput,
+                format!(
+                    "the site directory {} has a settings.php but no host in sites.php, so it \
+                     cannot be confirmed; nothing was changed",
+                    if drupal_site::check_directory(dir).is_ok() {
+                        dir.as_str()
+                    } else {
+                        "(unusable name)"
+                    }
+                ),
+            ),
+            Self::TooManySites => (
+                ErrorCode::InvalidInput,
+                format!(
+                    "this project has more than {} sites; nothing was changed",
+                    project::MAX_SITES
+                ),
             ),
             Self::Site(error) => (
                 ErrorCode::InvalidInput,
@@ -468,6 +519,17 @@ struct Manifest {
     /// The site whose database `database.sql` holds (multisite only).
     #[serde(default)]
     site: Option<UpdateSite>,
+    /// A project-wide update: one dump per site, `database-<n>.sql`. Then
+    /// `database_sha256` is empty.
+    #[serde(default)]
+    databases: Vec<BundleDatabase>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BundleDatabase {
+    site: project::ProjectSite,
+    sha256: String,
 }
 
 fn rel(path: String) -> SiteRelativePath {
@@ -549,13 +611,14 @@ fn is_multisite(
 
 /// Confirms the named site against `sites.php` and Drush (`--uri=<host>`
 /// selects it) before anything is changed, and that its database is its own.
+/// `base` already carries the site's host.
 fn verify_site(
     ctx: &Context<'_>,
-    req: &Request,
+    base: &drupal_action::Request,
     selector: &SiteSelector,
     cancel: &CancellationToken,
 ) -> Result<drupal_watchdog::VerifiedSite, Error> {
-    let docroot = req.base.document_root_str();
+    let docroot = base.document_root_str();
     let map = drupal_site::read_sites_map(Path::new(&docroot))
         .map_err(|e| Error::Site(SiteError::from(e)))?;
     let identity = DrupalSiteIdentity::resolve(Path::new(&docroot), &map, &selector.host)
@@ -563,22 +626,31 @@ fn verify_site(
     if identity.directory() != selector.directory {
         return Err(Error::Site(SiteError::DirectoryMismatch));
     }
+    verify_identity(ctx, base, &identity, cancel)
+}
+
+fn verify_identity(
+    ctx: &Context<'_>,
+    base: &drupal_action::Request,
+    identity: &DrupalSiteIdentity,
+    cancel: &CancellationToken,
+) -> Result<drupal_watchdog::VerifiedSite, Error> {
     let action = ctx.action();
     let status = drupal_action::drush(
         &action,
-        &req.base,
+        base,
         &["status", "--fields=site,db-name,db-status", "--format=json"],
         READ_TIMEOUT,
         cancel,
     )?;
     let conf = drupal_action::drush(
         &action,
-        &req.base,
+        base,
         &["sql:conf", "--format=json"],
         READ_TIMEOUT,
         cancel,
     )?;
-    let verified = drupal_watchdog::verify_drush(&identity, &status, &conf).map_err(Error::Site)?;
+    let verified = drupal_watchdog::verify_drush(identity, &status, &conf).map_err(Error::Site)?;
     // The rollback empties the whole database: only a database without a
     // table prefix belongs to this site alone.
     if verified.table_prefix.as_deref() != Some("") {
@@ -587,18 +659,71 @@ fn verify_site(
     Ok(verified)
 }
 
+/// `tar --exclude` patterns: the sites' public files are the visitors' and
+/// editors' content, not code, and are neither saved nor put back.
+fn files_exclude(base: &drupal_action::Request) -> Vec<String> {
+    let docroot = base.document_root_str();
+    let relative = Path::new(&docroot)
+        .strip_prefix(base.root())
+        .unwrap_or(Path::new(""));
+    vec![relative.join("sites/*/files").display().to_string()]
+}
+
+/// `<docroot>/sites/<dir>/files` that exist (also as a link): a rollback leaves them.
+fn public_files(base: &drupal_action::Request) -> Vec<std::path::PathBuf> {
+    let sites = Path::new(&base.document_root_str()).join("sites");
+    let Ok(entries) = std::fs::read_dir(sites) else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .map(|entry| entry.path().join("files"))
+        .filter(|path| std::fs::symlink_metadata(path).is_ok())
+        .collect()
+}
+
+/// Empties `dir` except the paths in `keep` (and what leads to them).
+fn empty_keeping(dir: &Path, keep: &[std::path::PathBuf]) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        if keep.contains(&path) {
+            continue;
+        }
+        if !entry.file_type()?.is_dir() {
+            std::fs::remove_file(&path)?;
+        } else if keep.iter().any(|kept| kept.starts_with(&path)) {
+            // `sites/default` is read-only after install.
+            let mode = std::fs::metadata(&path)?.permissions().mode();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode | 0o200))?;
+            empty_keeping(&path, keep)?;
+        } else {
+            std::fs::remove_dir_all(&path)?;
+        }
+    }
+    Ok(())
+}
+
 fn tar_bundle(
     ctx: &Context<'_>,
     req: &Request,
     dir: &str,
     cancel: &CancellationToken,
 ) -> Result<(), Error> {
-    update_bundle::tar_bundle(ctx.backup_root, ctx.tar_program, req.root(), dir, cancel).map_err(
-        |error| match error {
-            update_bundle::TarError::Run(error) => Error::Run(error),
-            _ => Error::BundleFailed,
-        },
+    let exclude = files_exclude(&req.base);
+    update_bundle::tar_bundle(
+        ctx.backup_root,
+        ctx.tar_program,
+        req.root(),
+        dir,
+        &exclude,
+        cancel,
     )
+    .map_err(|error| match error {
+        update_bundle::TarError::Run(error) => Error::Run(error),
+        _ => Error::BundleFailed,
+    })
 }
 
 fn bundle(
@@ -606,7 +731,6 @@ fn bundle(
     req: &Request,
     previous_maintenance: bool,
     versions_before: &BTreeMap<String, String>,
-    site: Option<&UpdateSite>,
     cancel: &CancellationToken,
 ) -> Result<(), Error> {
     let dir = format!("drupal-updates/{}", req.request_id);
@@ -630,7 +754,8 @@ fn bundle(
         versions_before: versions_before.clone(),
         files_sha256,
         database_sha256,
-        site: site.cloned(),
+        site: None,
+        databases: Vec::new(),
     };
     ctx.backup_root
         .create_new(
@@ -809,13 +934,37 @@ fn rollback(
     }
     let bundle_dir = ctx.backup_path.join(&dir);
     let files = bundle_dir.join("files.tar.gz");
-    let database = bundle_dir.join("database.sql");
-    for (path, expected) in [
-        (&files, &manifest.files_sha256),
-        (&database, &manifest.database_sha256),
-    ] {
-        match sha256_file(path) {
-            Ok((_, sum)) if &sum == expected => {}
+    // `(host, dump file, checksum)` of every database the bundle holds: one
+    // for a single site, one per site for a whole project.
+    let dumps: Vec<(Option<String>, String, String)> = if manifest.databases.is_empty() {
+        vec![(
+            base.site_host().map(str::to_owned),
+            "database.sql".into(),
+            manifest.database_sha256.clone(),
+        )]
+    } else {
+        manifest
+            .databases
+            .iter()
+            .enumerate()
+            .map(|(index, entry)| {
+                (
+                    entry.site.host.clone(),
+                    format!("database-{index}.sql"),
+                    entry.sha256.clone(),
+                )
+            })
+            .collect()
+    };
+    let mut checked = vec![(files.clone(), manifest.files_sha256.clone())];
+    checked.extend(
+        dumps
+            .iter()
+            .map(|(_, name, sha)| (bundle_dir.join(name), sha.clone())),
+    );
+    for (path, expected) in checked {
+        match sha256_file(&path) {
+            Ok((_, sum)) if sum == expected => {}
             _ => return Err(Error::BundleCorrupt),
         }
     }
@@ -838,17 +987,9 @@ fn rollback(
     }
 
     record(ctx, id, Step::RollbackStarted);
-    // Files: empty the project root (links are removed, never followed),
-    // then extract.
-    for entry in std::fs::read_dir(base.root()).map_err(Error::Io)? {
-        let entry = entry.map_err(Error::Io)?;
-        let path = entry.path();
-        if entry.file_type().map_err(Error::Io)?.is_dir() {
-            std::fs::remove_dir_all(&path).map_err(Error::Io)?;
-        } else {
-            std::fs::remove_file(&path).map_err(Error::Io)?;
-        }
-    }
+    // Files: empty the project root (links are removed, never followed) but
+    // for the sites' public files, then extract.
+    empty_keeping(base.root(), &public_files(base)).map_err(Error::Io)?;
     let archive = ctx
         .backup_root
         .open_regular_read(&rel(format!("{dir}/files.tar.gz")))
@@ -873,60 +1014,56 @@ fn rollback(
     }
 
     record(ctx, id, Step::FilesRestored);
-    // Database: Drush (restored with the files) names the connection.
+    // Databases: Drush (restored with the files) names each connection.
     let action = ctx.action();
-    let connection = drupal_action::read_db_connection(&action, base, &cancel)?
-        .ok_or(Error::UnsupportedDatabase)?;
-    update_db::empty_database(ctx.docker_program, &connection, &limits, &cancel).map_err(
-        |error| match error {
-            update_db::DbError::Run(error) => Error::Run(error),
-            update_db::DbError::Failed(why) => Error::RecoveryRequired(why.into()),
-        },
-    )?;
-    let dump = ctx
-        .backup_root
-        .open_regular_read(&rel(format!("{dir}/database.sql")))
-        .map_err(Error::Io)?;
-    let imported = process::run_with_stdin_handle(
-        &update_db::db_client(ctx.docker_program, &connection),
-        dump,
-        &limits,
-        &cancel,
-    )
-    .map_err(Error::Run)?;
-    if !exited_ok(&imported) {
-        return Err(Error::RecoveryRequired("the database import failed".into()));
+    for (host, name, _) in &dumps {
+        let site_base = base.for_site(host.clone());
+        let connection = drupal_action::read_db_connection(&action, &site_base, &cancel)?
+            .ok_or(Error::UnsupportedDatabase)?;
+        update_db::empty_database(ctx.docker_program, &connection, &limits, &cancel).map_err(
+            |error| match error {
+                update_db::DbError::Run(error) => Error::Run(error),
+                update_db::DbError::Failed(why) => Error::RecoveryRequired(why.into()),
+            },
+        )?;
+        let dump = ctx
+            .backup_root
+            .open_regular_read(&rel(format!("{dir}/{name}")))
+            .map_err(Error::Io)?;
+        let imported = process::run_with_stdin_handle(
+            &update_db::db_client(ctx.docker_program, &connection),
+            dump,
+            &limits,
+            &cancel,
+        )
+        .map_err(Error::Run)?;
+        if !exited_ok(&imported) {
+            return Err(Error::RecoveryRequired("the database import failed".into()));
+        }
     }
     record(ctx, id, Step::DatabaseRestored);
-    drush(&action, base, &["cache:rebuild"], RUN_TIMEOUT, &cancel)?;
     let before = manifest.versions_before.get("drupal/core").cloned();
-    probe(ctx, base, before.as_deref(), false, &cancel)
-        .map_err(|why| Error::RecoveryRequired(format!("after restoring: {why}")))?;
+    for (host, _, _) in &dumps {
+        let site_base = base.for_site(host.clone());
+        drush(
+            &action,
+            &site_base,
+            &["cache:rebuild"],
+            RUN_TIMEOUT,
+            &cancel,
+        )?;
+        probe(ctx, &site_base, before.as_deref(), false, &cancel)
+            .map_err(|why| Error::RecoveryRequired(format!("after restoring: {why}")))?;
+    }
     record(ctx, id, Step::RolledBack);
     Ok(manifest)
 }
 
-fn run(
+/// The Composer tool, the lock and the packages the request will update.
+fn prepare(
     ctx: &Context<'_>,
     req: &Request,
-    cancel: &CancellationToken,
-) -> Result<UpdateResult, Error> {
-    let action = ctx.action();
-    if req.kind == Kind::Restore {
-        let id = req.recovery_id.unwrap();
-        let manifest = rollback(ctx, &req.base, id)?;
-        return Ok(UpdateResult {
-            outcome: "restored".into(),
-            recovery_id: id.to_string(),
-            reason: None,
-            versions_before: manifest.versions_before.clone(),
-            versions_after: manifest.versions_before,
-            site: manifest.site,
-            completed_at_unix_secs: unix_now_secs(),
-        });
-    }
-
-    // Preflight: nothing is changed until all of this holds.
+) -> Result<(BTreeMap<String, String>, Vec<String>), Error> {
     if !ctx
         .tools_dir
         .join("composer/current/composer.phar")
@@ -946,23 +1083,65 @@ fn run(
             req.packages.clone()
         }
     };
-    let site = match &req.site {
-        Some(selector) => Some(update_site(&verify_site(ctx, req, selector, cancel)?)),
-        None if is_multisite(ctx, req, cancel)? => return Err(Error::Multisite),
-        None => None,
-    };
+    Ok((before, names))
+}
+
+fn watched_versions(
+    before: &BTreeMap<String, String>,
+    names: &[String],
+) -> BTreeMap<String, String> {
+    before
+        .iter()
+        .filter(|(name, _)| names.contains(name) || name.starts_with("drupal/core"))
+        .map(|(n, v)| (n.clone(), v.clone()))
+        .collect()
+}
+
+fn run(
+    ctx: &Context<'_>,
+    req: &Request,
+    cancel: &CancellationToken,
+) -> Result<UpdateResult, Error> {
+    let action = ctx.action();
+    if req.kind == Kind::Restore {
+        let id = req.recovery_id.unwrap();
+        let manifest = rollback(ctx, &req.base, id)?;
+        return Ok(UpdateResult {
+            outcome: "restored".into(),
+            recovery_id: id.to_string(),
+            reason: None,
+            versions_before: manifest.versions_before.clone(),
+            versions_after: manifest.versions_before,
+            site: manifest.site,
+            sites: manifest.databases.into_iter().map(|d| d.site).collect(),
+            completed_at_unix_secs: unix_now_secs(),
+        });
+    }
+
+    // Preflight: nothing is changed until all of this holds.
+    let (before, names) = prepare(ctx, req)?;
+    if req.site.is_some() {
+        return Err(Error::UseProjectScope);
+    }
+    let multisite = is_multisite(ctx, req, cancel)?;
+    if multisite != req.project {
+        return Err(if multisite {
+            Error::Multisite
+        } else {
+            Error::NotMultisite
+        });
+    }
+    if req.project {
+        return project::run(ctx, req, &before, &names, cancel);
+    }
     if drupal_action::read_db_connection(&action, &req.base, cancel)?.is_none() {
         return Err(Error::UnsupportedDatabase);
     }
     let previous = drupal_action::read_maintenance(&action, &req.base, cancel)?;
-    let watched: BTreeMap<String, String> = before
-        .iter()
-        .filter(|(name, _)| names.contains(name) || name.starts_with("drupal/core"))
-        .map(|(n, v)| (n.clone(), v.clone()))
-        .collect();
+    let watched = watched_versions(&before, &names);
 
     prune_bundles(ctx, req.request_id);
-    bundle(ctx, req, previous, &watched, site.as_ref(), cancel)?;
+    bundle(ctx, req, previous, &watched, cancel)?;
 
     // From here a failure is rolled back by the engine.
     let unlocked = unlock_default_site(req);
@@ -998,7 +1177,8 @@ fn run(
                 reason: None,
                 versions_before: watched,
                 versions_after: after,
-                site,
+                site: None,
+                sites: Vec::new(),
                 completed_at_unix_secs: unix_now_secs(),
             })
         }
@@ -1015,7 +1195,8 @@ fn run(
                 reason: Some(reason),
                 versions_before: watched.clone(),
                 versions_after: watched,
-                site,
+                site: None,
+                sites: Vec::new(),
                 completed_at_unix_secs: unix_now_secs(),
             })
         }
@@ -1047,6 +1228,11 @@ pub fn execute(
         drupal_site::acquire_locks(ctx.engine_state, req.root(), None, req.request_id)
             .map_err(|_| Error::ResourceBusy)?;
 
+    // A plan reads and changes nothing, so it neither records a transaction
+    // nor rolls an earlier update back.
+    if req.plan_only {
+        return project::plan(ctx, req, cancel);
+    }
     let operation = req.operation();
     let admitted = match preflight::run(
         &scope,
@@ -1155,6 +1341,7 @@ fn fail(
 
 pub(crate) mod composer_reason;
 use composer_reason::ComposerReason;
+mod project;
 mod reconcile;
 mod steps;
 use crate::{update_bundle, update_db};

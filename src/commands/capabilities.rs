@@ -44,6 +44,11 @@ struct Features {
     /// project and report it in the result. Without this field the engine
     /// rejects the key.
     drupal_update_site: bool,
+    /// `drupal.updateCore` and `drupal.updatePackages` accept
+    /// `scope: "project"` (every site of a multisite project together, with
+    /// `planOnly` to list them) and a multisite update that names one `site`
+    /// is refused. Without this field the engine rejects the keys.
+    drupal_update_project: bool,
     /// `drupal.cacheRebuild` accepts `site` (`{host, directory}`) for one site
     /// of a multisite project. Without this field the engine rejects the key.
     drupal_cache_rebuild_site: bool,
@@ -376,6 +381,7 @@ pub fn run() -> Result<Response, ResponseBuildError> {
                 drupal_update_db_safety: true,
                 drupal_watchdog_site: true,
                 drupal_update_site: true,
+                drupal_update_project: true,
                 drupal_cache_rebuild_site: true,
                 drupal_cron_maintenance_site: true,
                 joomla_update_major: true,

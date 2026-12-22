@@ -208,6 +208,7 @@ fn restoring_without_a_bundle_or_with_a_tampered_one_changes_nothing() {
         files_sha256: "0".repeat(64),
         database_sha256: "0".repeat(64),
         site: None,
+        databases: Vec::new(),
     };
     fs::write(
         bundle.join("manifest.json"),
@@ -360,6 +361,7 @@ fn bundle_of_now(fx: &Fixture, id: &str, steps: &[Step], transaction: bool) {
         files_sha256: sha256_file(&bundle.join("files.tar.gz")).unwrap().1,
         database_sha256: sha256_file(&bundle.join("database.sql")).unwrap().1,
         site: None,
+        databases: Vec::new(),
     };
     fs::write(
         bundle.join("manifest.json"),
@@ -532,6 +534,7 @@ fn a_bundle_of_another_project_is_not_touched() {
 }
 
 const SITE: &str = r#","site":{"host":"shop.test","directory":"shop"}"#;
+const PROJECT: &str = r#","scope":"project""#;
 
 #[test]
 fn parse_validates_the_site_and_never_takes_free_text() {
@@ -575,6 +578,7 @@ fn site_fixture(prefix: &str) -> Fixture {
         &docker,
         format!(
             "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{log}'\ncase \"$*\" in\n\
+             *sites.php*) exit 3 ;;\n\
              *sql:conf*) echo '{{\"driver\":\"mysql\",\"host\":\"db1\",\"username\":\"u\",\"password\":\"p\",\"database\":\"d\",\"prefix\":\"{prefix}\"}}' ;;\n\
              *status*) echo '{{\"site\":\"sites/shop\",\"db-name\":\"d\",\"db-status\":\"Connected\",\"bootstrap\":\"Successful\"}}' ;;\nesac\nexit 0\n",
             log = fx.dir.path().join("docker.log").display(),
@@ -587,54 +591,12 @@ fn site_fixture(prefix: &str) -> Fixture {
 #[test]
 fn a_site_with_a_table_prefix_is_refused_before_anything_changes() {
     let fx = site_fixture("shop_");
-    let error = run_request(&fx, "update-core", SITE).unwrap_err();
+    let error = run_request(&fx, "update-core", PROJECT).unwrap_err();
     assert!(matches!(error, Error::SiteDatabaseShared), "{error:?}");
     let log = docker_log(&fx);
     assert!(log.contains("--uri=shop.test"), "{log}");
     assert!(!log.contains("composer.phar"), "{log}");
     assert!(!fx.dir.path().join("backups/drupal-updates").exists());
-}
-
-#[test]
-fn a_host_that_sites_php_does_not_map_to_that_directory_is_refused() {
-    let fx = site_fixture("");
-    let wrong = r#","site":{"host":"shop.test","directory":"default"}"#;
-    let error = run_request(&fx, "update-core", wrong).unwrap_err();
-    assert!(
-        matches!(error, Error::Site(SiteError::DirectoryMismatch)),
-        "{error:?}"
-    );
-    let unmapped = r#","site":{"host":"other.test","directory":"shop"}"#;
-    let error = run_request_as(
-        &fx,
-        "update-core",
-        unmapped,
-        "123e4567-e89b-12d3-a456-426614174005",
-    )
-    .unwrap_err();
-    assert!(
-        matches!(error, Error::Site(SiteError::NotMapped)),
-        "{error:?}"
-    );
-    assert!(!docker_log(&fx).contains("composer.phar"));
-}
-
-#[test]
-fn a_site_result_says_every_site_changes_and_what_the_bundle_holds() {
-    let site = update_site(&drupal_watchdog::VerifiedSite {
-        host: "shop.test".into(),
-        directory: "shop".into(),
-        database: "shop_db".into(),
-        table_prefix: Some(String::new()),
-    });
-    assert!(site.affects_all_sites);
-    assert!(site.recovery_scope.contains("database of this site only"));
-    let json = serde_json::to_string(&site).unwrap();
-    assert!(
-        json.contains("affectsAllSites") && json.contains("recoveryScope"),
-        "{json}"
-    );
-    assert!(!json.contains("password"), "{json}");
 }
 
 #[test]
@@ -658,8 +620,9 @@ fn a_bundle_of_one_site_cannot_be_restored_as_another_or_as_none() {
             directory: "shop".into(),
             database: "d".into(),
             affects_all_sites: true,
-            recovery_scope: RECOVERY_SCOPE.into(),
+            recovery_scope: "files and the database of this site".into(),
         }),
+        databases: Vec::new(),
     };
     fs::write(
         bundle.join("manifest.json"),
@@ -680,4 +643,189 @@ fn a_bundle_of_one_site_cannot_be_restored_as_another_or_as_none() {
     )
     .unwrap_err();
     assert!(matches!(error, Error::BundleSiteMismatch), "{error:?}");
+}
+
+#[test]
+fn one_site_of_a_multisite_cannot_be_updated_alone() {
+    let fx = site_fixture("");
+    let error = run_request(&fx, "update-core", SITE).unwrap_err();
+    assert!(matches!(error, Error::UseProjectScope), "{error:?}");
+    let error = run_request_as(
+        &fx,
+        "update-core",
+        "",
+        "123e4567-e89b-12d3-a456-426614174005",
+    )
+    .unwrap_err();
+    assert!(matches!(error, Error::Multisite), "{error:?}");
+    assert!(!docker_log(&fx).contains("composer.phar"));
+    assert!(!fx.dir.path().join("backups/drupal-updates").exists());
+}
+
+#[test]
+fn the_project_scope_is_validated_when_parsed() {
+    for (kind, extra, ok) in [
+        ("update-core", PROJECT, true),
+        ("update-core", r#","scope":"project","planOnly":true"#, true),
+        ("update-core", r#","scope":"all""#, false),
+        ("update-core", r#","planOnly":true"#, false),
+        ("update-core", &format!("{PROJECT}{SITE}"), false),
+        (
+            "restore-update",
+            &format!(r#","recoveryId":"{ID}"{PROJECT}"#),
+            false,
+        ),
+    ] {
+        let got = Request::parse(kind, &plan("/var/www/s", extra), ID, None).is_ok();
+        assert_eq!(got, ok, "{kind} {extra}");
+    }
+}
+
+/// Three sites: `sites/default` (not in `sites.php`), `shop` (two hosts) and
+/// `blog`. The fake Drush selects the site its `--uri` names, each with its
+/// own database. A file `fail-blog-updatedb` in the temp dir makes the blog's
+/// database update fail.
+fn project_fixture() -> Fixture {
+    let fx = fixture(LOCK, JSON, true);
+    for dir in ["default", "shop", "blog"] {
+        let site = fx.root.join("web/sites").join(dir);
+        fs::create_dir_all(site.join("files")).unwrap();
+        fs::write(site.join("settings.php"), "<?php\n").unwrap();
+        fs::write(site.join("files/upload.txt"), format!("{dir} upload")).unwrap();
+    }
+    fs::write(
+        fx.root.join("web/sites/sites.php"),
+        "<?php\n$sites['shop.test'] = 'shop';\n$sites['www.shop.test'] = 'shop';\n$sites['blog.test'] = 'blog';\n",
+    )
+    .unwrap();
+    let docker = fx.dir.path().join("fake-docker");
+    fs::write(
+        &docker,
+        format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{log}'\n\
+             case \"$*\" in *sites.php*) exit 3 ;; esac\n\
+             case \"$*\" in *--uri=blog.test\\ updatedb) [ -f '{dir}/fail-blog-updatedb' ] && exit 1 ;; esac\n\
+             case \"$*\" in *--uri=shop.test*) site=shop ;; *--uri=blog.test*) site=blog ;; *) site=default ;; esac\n\
+             prev=''; val=''; for a in \"$@\"; do [ \"$prev\" = system.maintenance_mode ] && val=$a; prev=$a; done\n\
+             case \"$*\" in *updatedb:status*) exit 0 ;; esac\n\
+             case \"$*\" in *state:set*) echo \"$val\" > '{dir}'/maint-$site; exit 0 ;; *state:get*) cat '{dir}'/maint-$site 2>/dev/null || echo 0; exit 0 ;; esac\n\
+             case \"$*\" in\n\
+             *sql:conf*) echo \"{{\\\"driver\\\":\\\"mysql\\\",\\\"host\\\":\\\"db1\\\",\\\"username\\\":\\\"u\\\",\\\"password\\\":\\\"p\\\",\\\"database\\\":\\\"${{site}}_db\\\",\\\"prefix\\\":\\\"\\\"}}\" ;;\n\
+             *status*) echo \"{{\\\"site\\\":\\\"sites/$site\\\",\\\"db-name\\\":\\\"${{site}}_db\\\",\\\"db-status\\\":\\\"Connected\\\",\\\"bootstrap\\\":\\\"Successful\\\",\\\"drupal-version\\\":\\\"10.3.1\\\"}}\" ;;\nesac\nexit 0\n",
+            log = fx.dir.path().join("docker.log").display(),
+            dir = fx.dir.path().display(),
+        ),
+    )
+    .unwrap();
+    fx
+}
+
+#[test]
+fn a_plan_lists_every_site_and_changes_nothing() {
+    let fx = project_fixture();
+    let result = run_request(&fx, "update-core", r#","scope":"project","planOnly":true"#).unwrap();
+    assert_eq!(result.outcome, "planned");
+    let listed: Vec<(&str, Option<&str>, &str)> = result
+        .sites
+        .iter()
+        .map(|s| (s.directory.as_str(), s.host.as_deref(), s.database.as_str()))
+        .collect();
+    assert_eq!(
+        listed,
+        [
+            ("blog", Some("blog.test"), "blog_db"),
+            ("default", None, "default_db"),
+            ("shop", Some("shop.test"), "shop_db"),
+        ]
+    );
+    let log = docker_log(&fx);
+    assert!(
+        !log.contains("composer.phar") && !log.contains("updatedb\n"),
+        "{log}"
+    );
+    assert!(!fx.dir.path().join("backups/drupal-updates").exists());
+}
+
+#[test]
+fn a_project_with_a_site_that_cannot_be_confirmed_changes_nothing() {
+    // A directory with a settings.php that sites.php does not map.
+    let fx = project_fixture();
+    fs::create_dir_all(fx.root.join("web/sites/stray")).unwrap();
+    fs::write(fx.root.join("web/sites/stray/settings.php"), "<?php\n").unwrap();
+    let error = run_request(&fx, "update-core", PROJECT).unwrap_err();
+    assert!(
+        matches!(error, Error::SiteNotMapped(ref d) if d == "stray"),
+        "{error:?}"
+    );
+    // More sites than the limit.
+    let fx = project_fixture();
+    let mut map =
+        String::from("<?php\n$sites['shop.test'] = 'shop';\n$sites['blog.test'] = 'blog';\n");
+    for n in 0..11 {
+        fs::create_dir_all(fx.root.join(format!("web/sites/s{n}"))).unwrap();
+        map.push_str(&format!("$sites['s{n}.test'] = 's{n}';\n"));
+    }
+    fs::write(fx.root.join("web/sites/sites.php"), map).unwrap();
+    let error = run_request(&fx, "update-core", PROJECT).unwrap_err();
+    assert!(matches!(error, Error::TooManySites), "{error:?}");
+    let log = docker_log(&fx);
+    assert!(!log.contains("composer.phar"), "{log}");
+    assert!(!fx.dir.path().join("backups/drupal-updates").exists());
+}
+
+#[test]
+fn a_project_update_updates_every_site_and_saves_each_database() {
+    let fx = project_fixture();
+    let result = run_request(&fx, "update-core", PROJECT).unwrap();
+    assert_eq!(result.outcome, "updated", "{result:?}");
+    assert_eq!(result.sites.len(), 3);
+    let log = docker_log(&fx);
+    for uri in ["--uri=shop.test updatedb", "--uri=blog.test updatedb"] {
+        assert!(log.contains(uri), "{uri}\n{log}");
+    }
+    assert!(
+        log.lines()
+            .any(|l| l.ends_with("--no-interaction updatedb")),
+        "the default site: {log}"
+    );
+    let bundle = fx.dir.path().join("backups/drupal-updates").join(ID);
+    for name in [
+        "files.tar.gz",
+        "database-0.sql",
+        "database-1.sql",
+        "database-2.sql",
+        "manifest.json",
+    ] {
+        assert!(bundle.join(name).is_file(), "{name}");
+    }
+    // The sites' public files are not in the bundle.
+    let listing = std::process::Command::new("tar")
+        .arg("-tzf")
+        .arg(bundle.join("files.tar.gz"))
+        .output()
+        .unwrap();
+    let listing = String::from_utf8_lossy(&listing.stdout);
+    assert!(listing.contains("settings.php"), "{listing}");
+    assert!(!listing.contains("upload.txt"), "{listing}");
+}
+
+#[test]
+fn a_failure_on_one_site_rolls_back_the_whole_project() {
+    let fx = project_fixture();
+    fs::write(fx.dir.path().join("fail-blog-updatedb"), "").unwrap();
+    let result = run_request(&fx, "update-core", PROJECT).unwrap();
+    assert_eq!(result.outcome, "rolledBack", "{result:?}");
+    assert!(
+        result.reason.as_deref().unwrap_or("").contains("blog"),
+        "{result:?}"
+    );
+    let log = docker_log(&fx);
+    // Every site's database was emptied and imported again, not only the one
+    // that failed, and the sites' public files were left alone.
+    assert!(log.matches("mariadb -uu shop_db").count() >= 2, "{log}");
+    assert!(log.matches("mariadb -uu default_db").count() >= 2, "{log}");
+    for dir in ["default", "shop", "blog"] {
+        let upload = fx.root.join("web/sites").join(dir).join("files/upload.txt");
+        assert_eq!(fs::read_to_string(upload).unwrap(), format!("{dir} upload"));
+    }
 }

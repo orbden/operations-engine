@@ -296,6 +296,10 @@ fn capabilities_describe_only_implemented_operations() {
         serde_json::json!(true)
     );
     assert_eq!(
+        response["result"]["features"]["drupalUpdateProject"],
+        serde_json::json!(true)
+    );
+    assert_eq!(
         response["result"]["features"]["drupalCacheRebuildSite"],
         serde_json::json!(true)
     );

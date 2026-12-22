@@ -992,259 +992,44 @@ referer and location are never returned. Without Drush the error is
 with `SUBPROCESS_FAILED`. Advertised in `capabilities.operations` as
 `drupal.watchdog`.
 
-In a multisite project the request adds `site: {"host", "directory"}`
-(advertised as `features.drupalWatchdogSite`). The engine reads
-`<documentRoot>/sites/sites.php` as text (never executed, no symlink followed):
-only plain `$sites['host'] = 'directory';` lines are accepted, `directory` must
-be the one mapped to `host` (no fallback to `default`), and `sites/<directory>`
-must be a real directory. It then runs Drush with `--uri=<host>` and requires
-`drush status` to report `sites/<directory>` with `Connected` and the same
-database name as `drush sql:conf`. Otherwise the request fails with
-`INVALID_INPUT` and a message ending `nothing was read`. The answer then adds
-`site: {host, directory, database, tablePrefix?}`; no credential is returned.
-Without `site` the request and the answer are unchanged.
+The recovery bundle holds the project's files without the sites' public files
+(`sites/*/files`, which are content, not code): they are neither saved nor
+replaced by a rollback, which empties the rest of the project root.
 
-## `drupal.cacheRebuild`, `drupal.cronRun`, `drupal.maintenance`
+A multisite project (advertised as `features.drupalUpdateProject`) is updated
+as a whole, because Composer and core are shared code: the request adds
+`"scope": "project"`. A multisite request without it, and one that names a
+single `site`, is refused with `INVALID_INPUT` ("update the whole project");
+`scope: "project"` on a project with one site is refused too. `"planOnly":
+true` with the scope reads and changes nothing (no transaction, no rollback of
+an earlier update) and returns `outcome: "planned"` with `sites`, so the caller
+can show what will be updated and ask for confirmation.
 
-`drupal cache-rebuild`, `drupal cron-run` and `drupal maintenance` each accept
-a root-owned JSON request with the validated runtime container, the Drupal
-project root, the public document root (the project root itself or a directory
-below it), the site UID/GID and, for `maintenance` only, an explicit
-`"state": "on"` or `"off"`. Unknown fields are rejected, so there is no way to
-name a Drush command or argument: the operation selects a fixed argv
-(`cache:rebuild`, `core:cron`, or `state:set system.maintenance_mode 1|0
---input-format=integer` followed by `cache:rebuild`).
+The sites are the directories `sites.php` maps (static `$sites['host'] = 'dir';`
+lines only; several hosts of one directory count once) plus `sites/default`
+when it has a `settings.php` and `sites.php` does not name it. Every other
+`sites/<dir>/settings.php` must be mapped, at most 10 sites are accepted, and
+every site is confirmed like `drupal.watchdog` does (Drush with `--uri=<host>`,
+none for the unmapped default, selects `sites/<directory>` with a connected
+database) and must have a database of its own with no table prefix; otherwise
+the whole request fails with `INVALID_INPUT` and a message ending `nothing was
+changed`. The result carries `sites: [{host (null for the unmapped default),
+directory, database, previousMaintenance}]`.
 
-Under a per-site lock the engine runs Drush inside the site's container as the
-site user, never root, from the project root: the project's own
-`vendor/bin/drush` when it is executable, `drush` on `PATH` otherwise, with
-`--root=<document root>`. `maintenance` reads `system.maintenance_mode` back
-and fails the request if Drupal does not report the requested state. Output is
-bounded and the response carries no Drush output, only the action, the
-maintenance mode read back (for `maintenance`) and the completion time. The
-operations are transaction/audit recorded and replay their outcome for a
-retried request with the same idempotency key.
+Then, for all sites together: the bundle holds the files and one dump per site
+(`database-<n>.sql`, listed in the manifest with its SHA-256); each site not
+already in maintenance goes into it; `composer update` runs once; `updatedb` and
+`cache:rebuild` run for each site, then the probe; each maintenance mode is put
+back. A failure at any site rolls back the whole project (files, then every
+site's database, then the probe of every site) and reports `outcome:
+"rolledBack"`; if that does not complete the request fails with `recovery
+required` and the bundle is kept. `restoreUpdate` of such a bundle names no
+site. The journal (`steps.json`) records the shared steps once; the rollback is
+always whole, so per-site steps are not needed to repeat it.
 
-`cache-rebuild` also accepts `site: {"host", "directory"}` for one site of
-a multisite project (advertised as `features.drupalCacheRebuildSite`). The
-site is confirmed like `drupal.watchdog` does (static `sites.php` of plain
-`$sites['host'] = 'dir';` lines, `directory` is the one mapped to `host`, Drush
-run with `--uri=<host>` selects `sites/<directory>` with a connected database)
-before anything runs, under the project lock and then the lock of
-`sites/<directory>`; otherwise the request fails with `INVALID_INPUT` and a
-message ending `nothing was changed`. `cron-run` and `maintenance` take `site` the same way
-(advertised as `features.drupalCronMaintenanceSite`). Every other Drupal action refuses `site`.
-
-## `drupal.automatedCron`
-
-`drupal automated-cron` takes the same request as the other Drupal actions plus
-an optional `"interval"` (whole seconds, 0 to 31536000, default `0`; refused for
-every other Drupal action). It switches Drupal's web-triggered cron
-(`automated_cron.settings:interval`, `0` = off) so a system cron job can own the
-schedule, and can restore a previous interval. Under the same lock, idempotency
-and audit rules it runs, as the site user in the site's container, `drush
-config:get automated_cron.settings interval --format=json`, then (only when the
-value differs) `drush config:set --input-format=yaml automated_cron.settings
-interval <n>`, then reads it back and fails with `subprocessFailed` if Drupal
-does not report the requested value. Nothing is written to files. When Drush or
-Drupal cannot report the interval (no Drush, no Drupal, the `automated_cron`
-module uninstalled) the request fails before anything is set. The result has
-`previousInterval`, `interval` and `changed` (`false` for a repeat). The read
-accepts a nonnegative integer or a single JSON entry named
-`automated_cron.settings:interval`, as emitted by Drush; unrelated keys, extra
-entries, strings and malformed output are refused.
-
-## `drupal.updateDb`
-
-`drupal update-db` takes the same request as the other Drupal actions
-(without `state`). Under the per-site lock the engine first runs `drush
-updatedb:status --format=json` as the site user. When no update is pending it
-stops there (`changed: false`, `updatesPending: 0`): nothing is mutated. When
-updates are pending the engine, in this order: reads the maintenance mode
-(`state:get system.maintenance_mode`; unreadable output fails the request
-before anything changes), dumps the database into the
-backup root (for MySQL/MariaDB: connection from `drush sql:conf` and the
-database container's own `mariadb-dump`, so the PHP container needs no client,
-the password only in the environment of that one `docker exec`; the
-connection host must be the database container's name; other drivers use
-`drush sql:dump`) at `drupal-updates/<requestId>/database.sql` (a failed dump is
-deleted and the request fails with no update run), turns maintenance mode on
-unless it already was, runs `drush updatedb --no-interaction` (30 minute
-limit) and reads `updatedb:status` again; the request fails with
-`SUBPROCESS_FAILED` if any update is still listed. Whatever happened, the
-engine then puts the PREVIOUS maintenance mode back (also after an error, a
-timeout or a cancel); if it cannot, the request fails with a message saying
-the site may still be in maintenance mode. Status output that is not a JSON
-list or object is refused rather than guessed at. The result carries
-`changed`, `updatesPending` (before), `updatesRemaining` (after, `0` on
-success), `previousMaintenanceMode` and `backupFile` (relative to the backup
-root) and no Drush output. `capabilities` advertises
-`features.drupalUpdateDbSafety`; an engine without it neither backs up nor
-toggles maintenance, so clients must keep their own warning.
-
-## `joomla.updateCore`, `joomla.restoreUpdate`
-
-`joomla update-core` and `joomla restore-update` accept a root-owned JSON
-request with `container`, `projectRoot`, `uid` and `gid` (and, for restore,
-`recoveryId`) and, for `update-core` only, `allowMajor` (boolean, default false;
-advertised as `features.joomlaUpdateMajor`), one lock/idempotency/transaction/audit-backed request on a
-single-site Joomla 5 or later project (a Joomla 4 or older site is refused as
-invalid input before anything runs: its console has no `core:update:check`). Nothing else is accepted; there is no
-command argument.
-
-Preflight changes nothing: the project must have `cli/joomla.php` and a
-regular `configuration.php` whose database is `mysqli`/`pdomysql` on a
-container name, the installed version is read from
-`administrator/manifests/files/joomla.xml`, and `core:update:check` must offer
-a version with the **same major number**, or with the **next** major number
-when the request sets `allowMajor` (the caller's explicit confirmation; any
-other jump is refused). A site that is current, an unconfirmed major
-jump, an update server that cannot be reached and an answer the engine does
-not recognise are refused before anything is written.
-
-Then the engine writes a recovery bundle under
-`joomla-updates/<requestId>/` in the backup root (`files.tar.gz`, a
-`mariadb-dump` of the site database, `manifest.json` with SHA-256 sums, and
-`steps.json`, a journal of step names), puts the site offline (`site:down`),
-runs Joomla's own `php cli/joomla.php core:update` as the site user (the
-console fetches, verifies and unpacks the package and finalises the database;
-the engine downloads nothing), probes the site (installed version equals the
-offered one and `extension:list` boots and reads the database) and puts the
-site back to its earlier mode. Any failure after the bundle is rolled back by
-the engine itself: the project root is emptied and extracted from the bundle,
-the database is emptied and re-imported, and the probe runs again. The result
-is `updated` (`versionBefore`, `versionAfter`), `rolledBack` (with a fixed
-`reason`, never tool output) or, when the rollback itself fails, a
-`recovery required` error naming the `recoveryId`; a rollback that cannot be
-proved is never reported as success. `joomla.restoreUpdate` runs the same
-rollback from a kept bundle (bundles are pruned after seven days).
-
-A later `joomla.*` update request for the same project first rolls back an
-earlier update whose journal did not end in `finished` or `rolledBack`, and
-reports interrupted requests of these operations in `operation.incomplete`
-with `recoveredBy: joomla.restoreUpdate`. Extensions are not updated: Joomla's
-console has no command for it.
-
-An interrupted `drupal.updateCore`, `drupal.updatePackages` or `joomla.updateCore`
-row with a complete bundle also carries `restore: {projectRoot, site?: {host,
-directory}}` from the bundle manifest; the bundle id is the row's `requestId`.
-Absent means unknown.
-
-## `nextcloud.updateCore`, `nextcloud.restoreUpdate`
-
-`nextcloud update-core` and `nextcloud restore-update` accept a root-owned JSON
-request with `container`, `projectRoot`, `documentRoot` (the Nextcloud code
-directory: one directory directly below the project, as `application.install`
-makes it), `uid` and `gid`, and, for `update-core`, `archive: {url, sha256}`
-(the pinned release: only
-`https://download.nextcloud.com/server/releases/nextcloud-X.Y.Z.tar.bz2` and
-a lowercase SHA-256) or, for restore, `recoveryId`. One
-lock/idempotency/transaction/audit-backed request; nothing else is accepted
-and there is no command argument.
-
-Preflight changes nothing and downloads nothing until it holds: `occ`,
-`version.php` and `config/config.php` are regular files, `config.php` names a
-MySQL/MariaDB (`dbtype` `mysql`, `dbhost` a container name, with an optional
-`:port`; PostgreSQL, SQLite, a socket, `localhost` and an address are
-refused), the data directory (`datadirectory`) is named and lies outside the
-code directory, `occ status --output=json` reports an installed site whose
-version equals the one in `version.php`, a boolean maintenance mode and no
-pending upgrade (anything unclear is refused, never assumed), and the pinned
-version is **newer** than the installed one and the **same or the next major**
-(the same version, an older one and a skipped major are refused).
-
-Then the archive is fetched with `pinned_download` (no redirect, size and time
-limits, SHA-256 must equal the pin), unpacked beside the site as
-`<project>/.wcp-nc-update-<requestId>/public` (no absolute names, links out of
-the tree, hardlinks or devices), its `version.php` must be the version the URL
-names, and the tree passes to the site's UID. The engine then writes a recovery
-bundle under `nextcloud-updates/<requestId>/` in the backup root
-(`files.tar.gz` of the code directory with `config/`, a `mariadb-dump`,
-`manifest.json` with SHA-256 sums and `steps.json`, a journal of step names).
-The data directory is neither copied nor touched. The database is dumped just
-before maintenance mode goes on, so a change made to it in that short window
-is not in the bundle.
-
-The update itself: `occ maintenance:mode --on` (skipped when the site was
-already in maintenance), the code directory's content is replaced by the
-release's (the site's `config/`, `custom_apps/`, `themes/` and `.user.ini`
-stay), `occ upgrade --no-interaction` as the site user, `occ maintenance:mode
---off` (only if it was off before) and a probe: `occ status` reports the new
-version, the earlier maintenance mode and no pending upgrade. Any failure
-after the bundle is rolled back by the engine itself: the code directory is
-emptied and extracted from the bundle (which also brings the earlier
-maintenance mode back), the database is emptied and re-imported, and the probe
-runs for the old version. The result is `updated` (`versionBefore`,
-`versionAfter`), `rolledBack` (with a fixed `reason`, never tool output) or,
-when the rollback cannot be proved, a `recovery required` error naming the
-`recoveryId`. `nextcloud.restoreUpdate` runs the same rollback from a kept
-bundle (bundles are pruned after seven days). The database password is read
-from `config.php` only to be put in the environment of one `docker exec` (dump
-and restore); it is in no argument, journal, audit record or result.
-
-A later `nextcloud.*` update request for the same project first rolls back an
-earlier update whose journal did not end in `finished` or `rolledBack` (and
-removes unpacked releases a dead request left), and reports interrupted
-requests of these operations in `operation.incomplete` with
-`recoveredBy: nextcloud.restoreUpdate`. Apps are not updated separately:
-`occ upgrade` handles the ones Nextcloud ships and disables incompatible
-third-party apps itself.
-
-## `drupal.updateCore`, `drupal.updatePackages`, `drupal.restoreUpdate`
-
-`drupal update-core`, `drupal update-packages` and `drupal restore-update` take
-a root-owned JSON request `{container, projectRoot, documentRoot, uid, gid}`
-plus `packages` (`updatePackages`: 1 to 128 `vendor/name` identifiers of
-lowercase letters, digits, `.`, `_`, `-`; each must already be in
-`composer.lock`; `drupal/core*` is refused) or `recoveryId` (`restoreUpdate`: the
-request id of the update to undo). Unknown fields, versions and commands are
-rejected. Everything runs under the per-site lock shared with the other Drupal
-actions.
-
-Preflight changes nothing and refuses with `INVALID_INPUT` a multisite project
-(more than one `sites/*/settings.php`, or a `sites/sites.php` map), a project
-without `composer.json` and `composer.lock`, a database that is not MySQL/MariaDB
-reachable by container name, and (`updateCore`) a `composer.json` that requires
-no `drupal/core*` package. Then, in order: the maintenance mode is read; the
-recovery bundle is written to the backup root at
-`drupal-updates/<requestId>/` (`files.tar.gz` of the project root,
-`database.sql`, `manifest.json` with versions, the previous maintenance mode and
-SHA-256 sums; a failure here ends the request with nothing changed); maintenance
-mode goes on unless it already was; `composer update <names> --with-dependencies`
-runs as the site user with the managed Composer (`updateCore` names the
-`drupal/core*` packages composer.json requires); `drush updatedb` and `drush
-cache:rebuild` run; the health probe requires `drush status` to report
-`bootstrap: Successful`, no pending database update, and, for core, the
-version `composer.lock` now holds.
-
-When any step after the bundle fails, the engine rolls back by itself: the
-bundle's checksums and archive are verified, the project root is emptied and the
-archive extracted, the database is dropped and re-imported, the cache rebuilt
-and the probe run against the previous core version. The result then has
-`outcome: "rolledBack"` and a `reason`. If the rollback itself or its probe
-fails, the request fails with `SUBPROCESS_FAILED` and a message starting with
-`recovery required`; the bundle is kept. `restoreUpdate` runs the same rollback
-on request and reports `outcome: "restored"`; it refuses a missing bundle
-(`NOT_FOUND`) or one whose files do not match the manifest (`INVALID_INPUT`)
-before removing anything. A successful update reports `outcome: "updated"` and
-`versionsBefore`/`versionsAfter` for the requested packages and core. Results
-carry no Composer or Drush output. `composer update` is blocked by Composer itself when the
-locked core is affected by security advisories; such a request fails and is rolled back with
-nothing changed.
-
-In a multisite project the request adds `site: {"host", "directory"}` (advertised
-as `features.drupalUpdateSite`); without it a multisite project is refused. The
-site is confirmed like `drupal.watchdog` does (static `sites.php`, `directory`
-is the one mapped to `host`, Drush run with `--uri=<host>` selects
-`sites/<directory>` with a connected database), and the site's tables must have
-no prefix, because the rollback empties the whole database; otherwise the
-request fails with `INVALID_INPUT` and a message ending `nothing was changed`.
-Composer and core are shared code, so every site changes: the result adds
-`site: {host, directory, database, affectsAllSites: true, recoveryScope}`. The
-bundle holds the whole project's files and the named site's database only;
-other sites' databases are neither saved nor restored. The manifest records the
-site, and `restoreUpdate` (and the automatic rollback of an interrupted update)
-uses that site's `--uri`; a restore that names another site, or none, is refused.
+The older form, `site: {"host", "directory"}` (`features.drupalUpdateSite`), is
+only kept for restoring a bundle that was written with it: such a bundle holds
+one site's database, and `restoreUpdate` must name that site.
 
 ## `system.updatesStatus`
 
