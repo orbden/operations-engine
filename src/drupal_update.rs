@@ -1200,7 +1200,7 @@ fn fail(
     error
 }
 
-mod composer_reason;
+pub(crate) mod composer_reason;
 use composer_reason::ComposerReason;
 mod reconcile;
 mod steps;
