@@ -812,6 +812,10 @@ fn a_project_update_updates_every_site_and_saves_each_database() {
 #[test]
 fn a_failure_on_one_site_rolls_back_the_whole_project() {
     let fx = project_fixture();
+    // Not a public files directory: saved with the code and put back by it.
+    let private = fx.root.join("web/sites/default/private/files");
+    fs::create_dir_all(&private).unwrap();
+    fs::write(private.join("p.txt"), "private").unwrap();
     fs::write(fx.dir.path().join("fail-blog-updatedb"), "").unwrap();
     let result = run_request(&fx, "update-core", PROJECT).unwrap();
     assert_eq!(result.outcome, "rolledBack", "{result:?}");
@@ -824,8 +828,50 @@ fn a_failure_on_one_site_rolls_back_the_whole_project() {
     // that failed, and the sites' public files were left alone.
     assert!(log.matches("mariadb -uu shop_db").count() >= 2, "{log}");
     assert!(log.matches("mariadb -uu default_db").count() >= 2, "{log}");
+    assert_eq!(
+        fs::read_to_string(private.join("p.txt")).unwrap(),
+        "private"
+    );
     for dir in ["default", "shop", "blog"] {
         let upload = fx.root.join("web/sites").join(dir).join("files/upload.txt");
         assert_eq!(fs::read_to_string(upload).unwrap(), format!("{dir} upload"));
     }
+}
+
+#[test]
+fn a_site_directory_that_is_a_link_refuses_the_whole_project() {
+    let fx = project_fixture();
+    fs::create_dir_all(fx.root.join("elsewhere")).unwrap();
+    std::os::unix::fs::symlink(fx.root.join("elsewhere"), fx.root.join("web/sites/linked"))
+        .unwrap();
+    let error = run_request(&fx, "update-core", PROJECT).unwrap_err();
+    assert!(
+        matches!(error, Error::Site(SiteError::DirectoryNotUsable)),
+        "{error:?}"
+    );
+    assert!(!docker_log(&fx).contains("composer.phar"));
+}
+
+#[test]
+fn only_plain_public_files_directories_are_left_out_of_the_bundle() {
+    let fx = project_fixture();
+    fs::create_dir_all(fx.root.join("web/sites/we*ird/files")).unwrap();
+    let base = Request::parse(
+        "update-core",
+        &plan(&fx.root.display().to_string(), ""),
+        ID,
+        None,
+    )
+    .unwrap()
+    .base;
+    let listed: Vec<String> = files_exclude(&base);
+    assert_eq!(listed.len(), 3, "{listed:?}");
+    assert!(
+        listed.iter().all(|p| !p.contains(['*', '?', '['])),
+        "{listed:?}"
+    );
+    assert!(
+        listed.contains(&"./web/sites/shop/files".to_string()),
+        "{listed:?}"
+    );
 }
