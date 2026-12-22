@@ -89,6 +89,15 @@ impl SitesMap {
         Ok(Self(entries))
     }
 
+    /// Every mapped directory with the first (sorted) host that maps to it.
+    pub fn directories(&self) -> BTreeMap<String, String> {
+        let mut out = BTreeMap::new();
+        for (host, dir) in &self.0 {
+            out.entry(dir.clone()).or_insert_with(|| host.clone());
+        }
+        out
+    }
+
     /// The directory for exactly this host. No parent-domain search and no
     /// `default`.
     pub fn directory(&self, host: &str) -> Result<&str, Error> {
@@ -203,6 +212,21 @@ impl DrupalSiteIdentity {
             project_root,
             host: host.to_owned(),
             directory,
+        })
+    }
+
+    /// `sites/default`, which Drupal serves for a host no other directory
+    /// matches and which `sites.php` therefore does not name. The host is the
+    /// label `default`, not something a request can address.
+    pub fn default_site(project_root: &Path) -> Result<Self, Error> {
+        let project_root = project_root
+            .canonicalize()
+            .map_err(|_| Error::DirectoryNotUsable)?;
+        confirm_directory(&project_root, "default")?;
+        Ok(Self {
+            project_root,
+            host: "default".to_owned(),
+            directory: "default".to_owned(),
         })
     }
 

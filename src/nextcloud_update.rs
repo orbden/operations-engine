@@ -729,7 +729,8 @@ fn tar_bundle(
 ) -> Result<(), Error> {
     // `fd` stays open until tar has finished.
     let (fd, from) = anchored_dir(project, req)?;
-    let result = update_bundle::tar_bundle(ctx.backup_root, ctx.tar_program, &from, dir, cancel);
+    let result =
+        update_bundle::tar_bundle(ctx.backup_root, ctx.tar_program, &from, dir, &[], cancel);
     drop(fd);
     result.map_err(|error| match error {
         update_bundle::TarError::Run(error) => Error::Run(error),
