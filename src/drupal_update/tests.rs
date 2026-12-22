@@ -209,6 +209,7 @@ fn restoring_without_a_bundle_or_with_a_tampered_one_changes_nothing() {
         database_sha256: "0".repeat(64),
         site: None,
         databases: Vec::new(),
+        excluded: None,
     };
     fs::write(
         bundle.join("manifest.json"),
@@ -362,6 +363,7 @@ fn bundle_of_now(fx: &Fixture, id: &str, steps: &[Step], transaction: bool) {
         database_sha256: sha256_file(&bundle.join("database.sql")).unwrap().1,
         site: None,
         databases: Vec::new(),
+        excluded: None,
     };
     fs::write(
         bundle.join("manifest.json"),
@@ -623,6 +625,7 @@ fn a_bundle_of_one_site_cannot_be_restored_as_another_or_as_none() {
             recovery_scope: "files and the database of this site".into(),
         }),
         databases: Vec::new(),
+        excluded: None,
     };
     fs::write(
         bundle.join("manifest.json"),
@@ -864,14 +867,54 @@ fn only_plain_public_files_directories_are_left_out_of_the_bundle() {
     )
     .unwrap()
     .base;
-    let listed: Vec<String> = files_exclude(&base);
+    let listed: Vec<String> = public_files(&base)
+        .unwrap()
+        .iter()
+        .map(|p| p.display().to_string())
+        .collect();
     assert_eq!(listed.len(), 3, "{listed:?}");
     assert!(
         listed.iter().all(|p| !p.contains(['*', '?', '['])),
         "{listed:?}"
     );
     assert!(
-        listed.contains(&"./web/sites/shop/files".to_string()),
+        listed.contains(&"web/sites/shop/files".to_string()),
         "{listed:?}"
+    );
+}
+
+#[test]
+fn a_rollback_leaves_exactly_what_the_bundle_left_out() {
+    let fx = project_fixture();
+    fs::write(fx.dir.path().join("fail-blog-updatedb"), "").unwrap();
+    let result = run_request(&fx, "update-core", PROJECT).unwrap();
+    assert_eq!(result.outcome, "rolledBack", "{result:?}");
+    let manifest = fs::read_to_string(
+        fx.dir
+            .path()
+            .join("backups/drupal-updates")
+            .join(ID)
+            .join("manifest.json"),
+    )
+    .unwrap();
+    let manifest: serde_json::Value = serde_json::from_str(&manifest).unwrap();
+    assert_eq!(
+        manifest["excluded"],
+        serde_json::json!([
+            "web/sites/blog/files",
+            "web/sites/default/files",
+            "web/sites/shop/files"
+        ])
+    );
+}
+
+#[test]
+fn a_link_to_a_missing_target_in_sites_refuses_the_project() {
+    let fx = project_fixture();
+    std::os::unix::fs::symlink("nowhere", fx.root.join("web/sites/dangling")).unwrap();
+    let error = run_request(&fx, "update-core", PROJECT).unwrap_err();
+    assert!(
+        matches!(error, Error::Site(SiteError::DirectoryNotUsable)),
+        "{error:?}"
     );
 }

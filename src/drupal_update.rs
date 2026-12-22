@@ -523,6 +523,11 @@ struct Manifest {
     /// `database_sha256` is empty.
     #[serde(default)]
     databases: Vec<BundleDatabase>,
+    /// The sites' public files left out of `files.tar.gz`, relative to the
+    /// project root: exactly what a rollback leaves alone. A bundle without
+    /// the list (older engine) leaves what is there now.
+    #[serde(default)]
+    excluded: Option<Vec<std::path::PathBuf>>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -665,35 +670,43 @@ fn verify_identity(
 /// (`empty_keeping`), both from this one list. A name with a character tar
 /// would read as a pattern is not listed, so it is saved and restored like
 /// code.
-fn public_files(base: &drupal_action::Request) -> Vec<std::path::PathBuf> {
+fn public_files(base: &drupal_action::Request) -> Result<Vec<std::path::PathBuf>, Error> {
     let docroot = base.document_root_str();
     let Ok(relative) = Path::new(&docroot).strip_prefix(base.root()) else {
-        return Vec::new();
+        return Ok(Vec::new());
     };
     let plain = |part: &std::ffi::OsStr| {
         part.to_str()
             .is_some_and(|p| !p.contains(['*', '?', '[', ']', '\\']))
     };
     if !relative.iter().all(plain) {
-        return Vec::new();
+        return Ok(Vec::new());
     }
-    let Ok(entries) = std::fs::read_dir(Path::new(&docroot).join("sites")) else {
-        return Vec::new();
+    let entries = match std::fs::read_dir(Path::new(&docroot).join("sites")) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(Error::Io(error)),
     };
-    entries
-        .flatten()
-        .filter(|entry| plain(&entry.file_name()))
-        .map(|entry| relative.join("sites").join(entry.file_name()).join("files"))
-        .filter(|path| std::fs::symlink_metadata(base.root().join(path)).is_ok())
-        .collect()
-}
-
-/// Literal `tar --exclude` names (no wildcard character, see `public_files`).
-fn files_exclude(base: &drupal_action::Request) -> Vec<String> {
-    public_files(base)
-        .iter()
-        .map(|path| format!("./{}", path.display()))
-        .collect()
+    let mut found = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(Error::Io)?;
+        if !plain(&entry.file_name()) {
+            continue;
+        }
+        let path = relative.join("sites").join(entry.file_name()).join("files");
+        match std::fs::symlink_metadata(base.root().join(&path)) {
+            Ok(_) => found.push(path),
+            // `sites/sites.php` is a file: nothing is under it.
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) => {}
+            Err(error) => return Err(Error::Io(error)),
+        }
+    }
+    found.sort();
+    Ok(found)
 }
 
 /// Empties `dir` (whose path from the project root is `here`) except the
@@ -737,9 +750,14 @@ fn tar_bundle(
     ctx: &Context<'_>,
     req: &Request,
     dir: &str,
+    excluded: &[std::path::PathBuf],
     cancel: &CancellationToken,
 ) -> Result<(), Error> {
-    let exclude = files_exclude(&req.base);
+    // Literal names: `public_files` lists none with a wildcard character.
+    let exclude: Vec<String> = excluded
+        .iter()
+        .map(|path| format!("./{}", path.display()))
+        .collect();
     update_bundle::tar_bundle(
         ctx.backup_root,
         ctx.tar_program,
@@ -765,7 +783,8 @@ fn bundle(
     ctx.backup_root
         .create_dir_all(&rel(dir.clone()))
         .map_err(|_| Error::BundleFailed)?;
-    tar_bundle(ctx, req, &dir, cancel)?;
+    let excluded = public_files(&req.base)?;
+    tar_bundle(ctx, req, &dir, &excluded, cancel)?;
     // `database.sql` is written by the shared dump helper into the same dir.
     drupal_action::backup_database(&ctx.action(), &req.base, cancel)?;
     let bundle_dir = ctx.backup_path.join(&dir);
@@ -784,6 +803,7 @@ fn bundle(
         database_sha256,
         site: None,
         databases: Vec::new(),
+        excluded: Some(excluded),
     };
     ctx.backup_root
         .create_new(
@@ -953,7 +973,9 @@ fn rollback(
             .map_err(|_| Error::BundleMissing)?,
     )
     .map_err(|_| Error::BundleCorrupt)?;
-    if manifest.project_root != base.root().display().to_string() {
+    if manifest.project_root != base.root().display().to_string()
+        || manifest.document_root != base.document_root_str()
+    {
         return Err(Error::BundleCorrupt);
     }
     // A bundle holds one site's database: only that site may restore it.
@@ -1019,7 +1041,11 @@ fn rollback(
     // for the sites' public files, then extract.
     let root = cap_std::fs::Dir::open_ambient_dir(base.root(), cap_std::ambient_authority())
         .map_err(Error::Io)?;
-    empty_keeping(&root, Path::new(""), &public_files(base)).map_err(Error::Io)?;
+    let keep = match &manifest.excluded {
+        Some(list) => list.clone(),
+        None => public_files(base)?,
+    };
+    empty_keeping(&root, Path::new(""), &keep).map_err(Error::Io)?;
     let archive = ctx
         .backup_root
         .open_regular_read(&rel(format!("{dir}/files.tar.gz")))

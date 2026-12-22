@@ -42,12 +42,12 @@ fn settings_directories(docroot: &Path) -> Result<Vec<String>, Error> {
         let name = entry.file_name().into_string().map_err(|_| unusable())?;
         let kind = entry.file_type().map_err(Error::Io)?;
         if kind.is_symlink() {
-            // A link to a directory is a site Drupal may serve and the engine
-            // cannot confirm; a link to a file (or a dead one) is not.
-            if std::fs::metadata(entry.path()).is_ok_and(|m| m.is_dir()) {
-                return Err(unusable());
+            // Only a link that resolves to a plain file is no site; a link to
+            // a directory, a dead one or one that cannot be read refuses.
+            match std::fs::metadata(entry.path()) {
+                Ok(target) if target.is_file() => continue,
+                _ => return Err(unusable()),
             }
-            continue;
         }
         if !kind.is_dir() {
             continue;
@@ -157,7 +157,8 @@ fn bundle(
     ctx.backup_root
         .create_dir_all(&rel(dir.clone()))
         .map_err(|_| Error::BundleFailed)?;
-    tar_bundle(ctx, req, &dir, cancel)?;
+    let excluded = public_files(&req.base)?;
+    tar_bundle(ctx, req, &dir, &excluded, cancel)?;
     let action = ctx.action();
     let limits = ProcessLimits {
         timeout: UPDATE_TIMEOUT,
@@ -201,6 +202,7 @@ fn bundle(
         database_sha256: String::new(),
         site: None,
         databases,
+        excluded: Some(excluded),
     };
     ctx.backup_root
         .create_new(
