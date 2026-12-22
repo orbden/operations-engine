@@ -1085,7 +1085,8 @@ toggles maintenance, so clients must keep their own warning.
 
 `joomla update-core` and `joomla restore-update` accept a root-owned JSON
 request with `container`, `projectRoot`, `uid` and `gid` (and, for restore,
-`recoveryId`), one lock/idempotency/transaction/audit-backed request on a
+`recoveryId`) and, for `update-core` only, `allowMajor` (boolean, default false;
+advertised as `features.joomlaUpdateMajor`), one lock/idempotency/transaction/audit-backed request on a
 single-site Joomla 5 or later project (a Joomla 4 or older site is refused as
 invalid input before anything runs: its console has no `core:update:check`). Nothing else is accepted; there is no
 command argument.
@@ -1094,7 +1095,9 @@ Preflight changes nothing: the project must have `cli/joomla.php` and a
 regular `configuration.php` whose database is `mysqli`/`pdomysql` on a
 container name, the installed version is read from
 `administrator/manifests/files/joomla.xml`, and `core:update:check` must offer
-a version with the **same major number**. A site that is current, a major
+a version with the **same major number**, or with the **next** major number
+when the request sets `allowMajor` (the caller's explicit confirmation; any
+other jump is refused). A site that is current, an unconfirmed major
 jump, an update server that cannot be reached and an answer the engine does
 not recognise are refused before anything is written.
 

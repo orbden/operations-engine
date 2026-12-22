@@ -17,7 +17,8 @@
 //!
 //! The caller supplies only validated paths and UID/GID. Before anything is
 //! changed the engine runs `core:update:check` and refuses a major-version
-//! jump or an answer it does not recognise.
+//! jump (unless the request confirms the next major with `allowMajor`) or an
+//! answer it does not recognise.
 //!
 //! This follows `drupal_update` (same bundle layout, journal and interrupted
 //! update handling). The shared database steps live in `update_db`; the rest
@@ -75,11 +76,16 @@ struct Plan {
     gid: u32,
     /// `restoreUpdate` only: the request id of the update to undo.
     recovery_id: Option<String>,
+    /// `updateCore` only: the caller confirmed an update to the next major
+    /// version. Without it a major jump is refused.
+    #[serde(default)]
+    allow_major: bool,
 }
 
 pub struct Request {
     kind: Kind,
     recovery_id: Option<RequestId>,
+    allow_major: bool,
     /// The shared container/root/user request shape of `drupal_action`; the
     /// Joomla project root is its document root too.
     base: drupal_action::Request,
@@ -104,6 +110,9 @@ impl Request {
         key: Option<&str>,
     ) -> Result<Self, RequestError> {
         let plan: Plan = serde_json::from_str(json).map_err(|_| RequestError::InvalidJson)?;
+        if plan.allow_major && kind != "update-core" {
+            return Err(RequestError::InvalidShape);
+        }
         let (kind, recovery_id) = match (kind, plan.recovery_id) {
             ("update-core", None) => (Kind::Core, None),
             ("restore-update", Some(id)) => (
@@ -129,6 +138,7 @@ impl Request {
         Ok(Self {
             kind,
             recovery_id,
+            allow_major: plan.allow_major,
             base,
             request_id: RequestId::parse(request_id)
                 .map_err(|_| RequestError::Base(drupal_action::RequestError::InvalidRequestId))?,
@@ -257,8 +267,8 @@ impl Error {
             }
             Self::NothingToUpdate => invalid("Joomla is already up to date; nothing was changed"),
             Self::MajorUpdate => invalid(
-                "the offered Joomla version has a different major number; major updates are not \
-                 supported here, nothing was changed",
+                "the offered Joomla version has a different major number; only the next major \
+                 version is allowed, and only when the request confirms it; nothing was changed",
             ),
             Self::UpdateCheckFailed => (
                 ErrorCode::DependencyUnavailable,
@@ -463,6 +473,17 @@ fn parse_offer(stdout: &str) -> Option<Offer> {
         .then_some(Offer::Current)
 }
 
+/// The same major number always passes; the next one only when the caller
+/// confirmed it (`allow_major`); anything else, or a version without a
+/// readable major number, is refused.
+fn check_major(installed: &str, target: &str, allow_major: bool) -> Result<(), Error> {
+    match (major(installed), major(target)) {
+        (Some(from), Some(to)) if from == to => Ok(()),
+        (Some(from), Some(to)) if allow_major && from.checked_add(1) == Some(to) => Ok(()),
+        _ => Err(Error::MajorUpdate),
+    }
+}
+
 fn target_version(
     ctx: &Context<'_>,
     req: &Request,
@@ -477,11 +498,8 @@ fn target_version(
     let text = output.stdout.text().into_owned();
     match parse_offer(&text) {
         Some(Offer::Version(target)) => {
-            if major(&target).is_none() || major(&target) != major(installed) {
-                Err(Error::MajorUpdate)
-            } else {
-                Ok(target)
-            }
+            check_major(installed, &target, req.allow_major)?;
+            Ok(target)
         }
         Some(Offer::Current) => Err(Error::NothingToUpdate),
         None => Err(Error::UpdateCheckUnclear),
@@ -1312,6 +1330,48 @@ mod tests {
         ] {
             assert_eq!(major(version), expected, "{version:?}");
         }
+    }
+
+    #[test]
+    fn a_major_jump_needs_the_confirmation_and_only_goes_to_the_next_major() {
+        for (installed, target, allow, ok) in [
+            ("5.2.3", "5.4.10", false, true),
+            ("5.2.3", "5.4.10", true, true),
+            ("5.4.10", "6.0.0", false, false),
+            ("5.4.10", "6.0.0", true, true),
+            ("5.4.10", "7.0.0", true, false),
+            ("5.4.10", "4.4.0", true, false),
+            ("5.4.10", "x", true, false),
+            ("x", "6.0.0", true, false),
+            ("4294967295.0", "4294967296.0", true, false),
+        ] {
+            assert_eq!(
+                check_major(installed, target, allow).is_ok(),
+                ok,
+                "{installed} -> {target} allow={allow}"
+            );
+        }
+    }
+
+    #[test]
+    fn allow_major_is_for_the_core_update_only() {
+        let plan = |extra: &str| {
+            format!(
+                r#"{{"container":"runtime-1","projectRoot":"/var/www/j","uid":1000,"gid":1000{extra}}}"#
+            )
+        };
+        let id = "123e4567-e89b-12d3-a456-426614174000";
+        let parse = |kind: &str, extra: &str| Request::parse(kind, &plan(extra), id, None);
+        assert!(parse("update-core", r#","allowMajor":true"#).is_ok());
+        assert!(parse("update-core", r#","allowMajor":false"#).is_ok());
+        assert!(parse("update-core", r#","allowMajor":"yes""#).is_err());
+        assert!(
+            parse(
+                "restore-update",
+                &format!(r#","recoveryId":"{id}","allowMajor":true"#)
+            )
+            .is_err()
+        );
     }
 
     #[test]
