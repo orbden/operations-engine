@@ -1,4 +1,4 @@
-//! The steps of a recovery-first update (Drupal, Joomla, Nextcloud) as one type.
+//! The steps of a recovery-first update (Drupal, Joomla, Nextcloud, WordPress) as one type.
 //!
 //! Each update keeps a diagnostic journal, `<bundles>/<request id>/steps.json`,
 //! of how far it got, so a later request can tell an interrupted update from
@@ -20,7 +20,8 @@ pub const MAX_JOURNAL_BYTES: usize = 8 * 1024;
 /// One step reached. Which steps an update uses depends on the CMS: Drupal
 /// has `MaintenanceOn`, `ComposerDone` and `DatabaseUpdated`; Joomla has
 /// `OfflineOn` and `Updated`; Nextcloud has `MaintenanceOn`, `CodeReplaced`
-/// and `Updated`. The rest are shared.
+/// and `Updated`; WordPress has only `Bundled`, `Updated` and `Finished`
+/// (no engine rollback). The rest are shared.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Step {
@@ -163,6 +164,9 @@ pub fn journal_dir(operation: &str) -> Option<&'static str> {
         "drupal.updateCore" | "drupal.updatePackages" => Some("drupal-updates"),
         "joomla.updateCore" => Some("joomla-updates"),
         "nextcloud.updateCore" => Some("nextcloud-updates"),
+        "wordpress.updateCore" | "wordpress.updatePlugins" | "wordpress.updateThemes" => {
+            Some("wordpress-updates")
+        }
         _ => None,
     }
 }
@@ -295,12 +299,12 @@ mod tests {
     #[test]
     fn failpoint_names_are_unique_per_kind_and_step() {
         let mut seen = std::collections::BTreeSet::new();
-        for kind in ["drupal", "joomla", "nextcloud"] {
+        for kind in ["drupal", "joomla", "nextcloud", "wordpress"] {
             for step in Step::ALL {
                 assert!(seen.insert(step.failpoint(kind)), "{kind} {step:?}");
             }
         }
-        assert_eq!(seen.len(), 3 * Step::ALL.len());
+        assert_eq!(seen.len(), 4 * Step::ALL.len());
     }
 
     #[test]
@@ -341,6 +345,13 @@ mod tests {
             journal_dir("nextcloud.updateCore"),
             Some("nextcloud-updates")
         );
+        for op in [
+            "wordpress.updateCore",
+            "wordpress.updatePlugins",
+            "wordpress.updateThemes",
+        ] {
+            assert_eq!(journal_dir(op), Some("wordpress-updates"));
+        }
         assert_eq!(journal_dir("nextcloud.restoreUpdate"), None);
         assert_eq!(journal_dir("drupal.restoreUpdate"), None);
         assert_eq!(journal_dir("site.deploy"), None);

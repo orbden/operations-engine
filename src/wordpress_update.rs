@@ -22,6 +22,38 @@ pub const OPERATION: &str = "wordpress.updateCore";
 pub const PLUGINS_OPERATION: &str = "wordpress.updatePlugins";
 pub const THEMES_OPERATION: &str = "wordpress.updateThemes";
 
+mod steps {
+    //! The journal of how far one update got (see `update_steps`): step names
+    //! only, written best effort next to the recovery files. WordPress has no
+    //! engine rollback, so the journal only lets a client recognise an
+    //! interrupted update. `WCP_FAILPOINT=wordpress-update-after-<step>` kills
+    //! the process after a step is written (failpoints feature, tests only).
+
+    use super::Context;
+    pub use crate::update_steps::{Journal, Step};
+    use crate::{clock::unix_now_secs, site::SiteRelativePath, transaction::RequestId};
+
+    fn path(id: RequestId) -> SiteRelativePath {
+        SiteRelativePath::parse(format!("wordpress-updates/{id}/steps.json")).unwrap()
+    }
+
+    /// Appends `step` to the journal of update `id`, then hits its failpoint.
+    /// Errors are ignored: the journal is diagnostic.
+    pub fn record(ctx: &Context<'_>, id: RequestId, step: Step) {
+        let journal = ctx
+            .backup_root
+            .read_to_string(&path(id))
+            .ok()
+            .and_then(|text| Journal::parse(&text))
+            .unwrap_or_default();
+        if let Some(bytes) = journal.with_step(step, unix_now_secs()) {
+            let _ = ctx.backup_root.write_atomic(&path(id), &bytes);
+        }
+        crate::failpoint::hit(&step.failpoint("wordpress"));
+    }
+}
+use steps::{Step, record};
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Plan {
@@ -349,6 +381,7 @@ pub fn execute(
         cancel,
     )
     .map_err(|e| fail(&scope, &state_path, &audit_path, state.clone(), e))?;
+    record(ctx, req.request_id, Step::Bundled);
     let update = match &req.update {
         Update::Core(version) => {
             let mut args = vec!["core".to_owned(), "update".to_owned()];
@@ -403,6 +436,7 @@ pub fn execute(
             Error::Rejected(code),
         ));
     }
+    record(ctx, req.request_id, Step::Updated);
     let text = String::from_utf8(output.stdout.bytes).map_err(|_| {
         fail(
             &scope,
@@ -432,6 +466,7 @@ pub fn execute(
         &audit_path,
         &AuditRecord::result(req.request_id, true, None),
     );
+    record(ctx, req.request_id, Step::Finished);
     drop(lock);
     Ok(result)
 }
