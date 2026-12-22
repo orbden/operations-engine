@@ -659,47 +659,75 @@ fn verify_identity(
     Ok(verified)
 }
 
-/// `tar --exclude` patterns: the sites' public files are the visitors' and
-/// editors' content, not code, and are neither saved nor put back.
-fn files_exclude(base: &drupal_action::Request) -> Vec<String> {
-    let docroot = base.document_root_str();
-    let relative = Path::new(&docroot)
-        .strip_prefix(base.root())
-        .unwrap_or(Path::new(""));
-    vec![relative.join("sites/*/files").display().to_string()]
-}
-
-/// `<docroot>/sites/<dir>/files` that exist (also as a link): a rollback leaves them.
+/// `<docroot>/sites/<dir>/files` (relative to the project root) that exist,
+/// also as a link. They are the visitors' and editors' content, not code: the
+/// bundle does not hold them (`files_exclude`) and a rollback leaves them
+/// (`empty_keeping`), both from this one list. A name with a character tar
+/// would read as a pattern is not listed, so it is saved and restored like
+/// code.
 fn public_files(base: &drupal_action::Request) -> Vec<std::path::PathBuf> {
-    let sites = Path::new(&base.document_root_str()).join("sites");
-    let Ok(entries) = std::fs::read_dir(sites) else {
+    let docroot = base.document_root_str();
+    let Ok(relative) = Path::new(&docroot).strip_prefix(base.root()) else {
+        return Vec::new();
+    };
+    let plain = |part: &std::ffi::OsStr| {
+        part.to_str()
+            .is_some_and(|p| !p.contains(['*', '?', '[', ']', '\\']))
+    };
+    if !relative.iter().all(plain) {
+        return Vec::new();
+    }
+    let Ok(entries) = std::fs::read_dir(Path::new(&docroot).join("sites")) else {
         return Vec::new();
     };
     entries
         .flatten()
-        .map(|entry| entry.path().join("files"))
-        .filter(|path| std::fs::symlink_metadata(path).is_ok())
+        .filter(|entry| plain(&entry.file_name()))
+        .map(|entry| relative.join("sites").join(entry.file_name()).join("files"))
+        .filter(|path| std::fs::symlink_metadata(base.root().join(path)).is_ok())
         .collect()
 }
 
-/// Empties `dir` except the paths in `keep` (and what leads to them).
-fn empty_keeping(dir: &Path, keep: &[std::path::PathBuf]) -> std::io::Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-    for entry in std::fs::read_dir(dir)? {
+/// Literal `tar --exclude` names (no wildcard character, see `public_files`).
+fn files_exclude(base: &drupal_action::Request) -> Vec<String> {
+    public_files(base)
+        .iter()
+        .map(|path| format!("./{}", path.display()))
+        .collect()
+}
+
+/// Empties `dir` (whose path from the project root is `here`) except the
+/// paths in `keep` and what leads to them. Every step goes through a directory
+/// handle that cannot leave the root, so a link swapped in meanwhile does not
+/// send the removal elsewhere.
+fn empty_keeping(
+    dir: &cap_std::fs::Dir,
+    here: &Path,
+    keep: &[std::path::PathBuf],
+) -> std::io::Result<()> {
+    use cap_std::fs::PermissionsExt;
+    for entry in dir.entries()? {
         let entry = entry?;
-        let path = entry.path();
+        let name = entry.file_name();
+        let path = here.join(&name);
         if keep.contains(&path) {
             continue;
         }
         if !entry.file_type()?.is_dir() {
-            std::fs::remove_file(&path)?;
+            dir.remove_file(&name)?;
         } else if keep.iter().any(|kept| kept.starts_with(&path)) {
+            let inner = dir.open_dir(&name)?;
             // `sites/default` is read-only after install.
-            let mode = std::fs::metadata(&path)?.permissions().mode();
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode | 0o200))?;
-            empty_keeping(&path, keep)?;
+            let mode = inner.dir_metadata()?.permissions().mode();
+            inner.set_permissions(
+                ".",
+                cap_std::fs::Permissions::from_std(std::os::unix::fs::PermissionsExt::from_mode(
+                    mode | 0o200,
+                )),
+            )?;
+            empty_keeping(&inner, &path, keep)?;
         } else {
-            std::fs::remove_dir_all(&path)?;
+            dir.remove_dir_all(&name)?;
         }
     }
     Ok(())
@@ -989,7 +1017,9 @@ fn rollback(
     record(ctx, id, Step::RollbackStarted);
     // Files: empty the project root (links are removed, never followed) but
     // for the sites' public files, then extract.
-    empty_keeping(base.root(), &public_files(base)).map_err(Error::Io)?;
+    let root = cap_std::fs::Dir::open_ambient_dir(base.root(), cap_std::ambient_authority())
+        .map_err(Error::Io)?;
+    empty_keeping(&root, Path::new(""), &public_files(base)).map_err(Error::Io)?;
     let archive = ctx
         .backup_root
         .open_regular_read(&rel(format!("{dir}/files.tar.gz")))

@@ -31,17 +31,31 @@ pub struct ProjectSite {
     pub previous_maintenance: bool,
 }
 
-/// Directories of `sites/` that hold a `settings.php`.
+/// Directories of `sites/` that hold a `settings.php`. An entry that cannot be
+/// read, has no UTF-8 name or is a link to a directory is not skipped: the
+/// whole update is refused, so no site can hide from the check.
 fn settings_directories(docroot: &Path) -> Result<Vec<String>, Error> {
+    let unusable = || Error::Site(SiteError::DirectoryNotUsable);
     let mut found = Vec::new();
     for entry in std::fs::read_dir(docroot.join("sites")).map_err(Error::Io)? {
         let entry = entry.map_err(Error::Io)?;
-        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+        let name = entry.file_name().into_string().map_err(|_| unusable())?;
+        let kind = entry.file_type().map_err(Error::Io)?;
+        if kind.is_symlink() {
+            // A link to a directory is a site Drupal may serve and the engine
+            // cannot confirm; a link to a file (or a dead one) is not.
+            if std::fs::metadata(entry.path()).is_ok_and(|m| m.is_dir()) {
+                return Err(unusable());
+            }
             continue;
-        };
-        let settings = std::fs::symlink_metadata(entry.path().join("settings.php"));
-        if entry.file_type().map_err(Error::Io)?.is_dir() && settings.is_ok_and(|m| m.is_file()) {
-            found.push(name);
+        }
+        if !kind.is_dir() {
+            continue;
+        }
+        match std::fs::symlink_metadata(entry.path().join("settings.php")) {
+            Ok(_) => found.push(name),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(Error::Io(error)),
         }
     }
     found.sort();
