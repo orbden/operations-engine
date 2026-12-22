@@ -45,7 +45,7 @@ use crate::{
         resource_lock,
         state::{self, TransactionStatus},
     },
-    update_db,
+    update_bundle, update_db,
     wordpress_migrate_export::sha256_file,
 };
 use serde::{Deserialize, Serialize};
@@ -55,7 +55,6 @@ pub const CORE: &str = "joomla.updateCore";
 pub const RESTORE: &str = "joomla.restoreUpdate";
 
 /// Recovery bundles are kept this long.
-const RETENTION_SECS: u64 = 7 * 24 * 60 * 60;
 /// A real `configuration.php` is a few KiB; anything bigger is not one.
 const MAX_CONFIG_BYTES: u64 = 256 * 1024;
 const MAX_MANIFEST_XML_BYTES: u64 = 64 * 1024;
@@ -532,32 +531,12 @@ fn tar_bundle(
     dir: &str,
     cancel: &CancellationToken,
 ) -> Result<(), Error> {
-    let file = ctx
-        .backup_root
-        .create_new_file(&rel(format!("{dir}/files.tar.gz")))
-        .map_err(|_| Error::BundleFailed)?;
-    let output = process::run_with_stdout_file(
-        &ProcessRequest::new(ctx.tar_program).args([
-            "-C".to_owned(),
-            req.root().display().to_string(),
-            "-czpf".into(),
-            "-".into(),
-            "--numeric-owner".into(),
-            ".".into(),
-        ]),
-        file,
-        &ProcessLimits {
-            timeout: UPDATE_TIMEOUT,
-            max_stdout_bytes: 0,
-            max_stderr_bytes: MAX_OUTPUT,
+    update_bundle::tar_bundle(ctx.backup_root, ctx.tar_program, req.root(), dir, cancel).map_err(
+        |error| match error {
+            update_bundle::TarError::Run(error) => Error::Run(error),
+            _ => Error::BundleFailed,
         },
-        cancel,
     )
-    .map_err(Error::Run)?;
-    if !exited_ok(&output) {
-        return Err(Error::BundleFailed);
-    }
-    Ok(())
 }
 
 /// Dumps the site database through the database container's own client,
@@ -628,31 +607,8 @@ fn bundle(
     Ok(())
 }
 
-/// Removes bundles older than the retention window. Best effort: a bundle
-/// that cannot be removed stays for the next run, and the one belonging to
-/// this request is never touched.
 fn prune_bundles(ctx: &Context<'_>, keep: RequestId) {
-    let Ok(parent) = ctx.backup_root.open_managed_dir(&rel(BUNDLES_DIR.into())) else {
-        return;
-    };
-    let Ok(children) = parent.child_entries() else {
-        return;
-    };
-    for child in children {
-        let Some(name) = child.name.to_str().filter(|n| *n != keep.to_string()) else {
-            continue;
-        };
-        let path = rel(name.to_owned());
-        let old = child.is_dir
-            && parent
-                .modified(&path)
-                .ok()
-                .and_then(|time| time.elapsed().ok())
-                .is_some_and(|age| age.as_secs() > RETENTION_SECS);
-        if old {
-            let _ = parent.remove_dir_all(&path);
-        }
-    }
+    update_bundle::prune_bundles(ctx.backup_root, BUNDLES_DIR, keep);
 }
 
 // ── Update, probe, rollback ──────────────────────────────────────────────

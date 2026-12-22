@@ -165,6 +165,7 @@ pub mod tar_extract;
 pub(crate) mod test_support;
 pub mod tool_manage;
 pub mod transaction;
+pub mod update_bundle;
 pub mod update_db;
 pub mod update_steps;
 pub mod util;
