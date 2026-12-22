@@ -65,7 +65,7 @@ pub enum Error {
     /// `removeRoot`: the release tree named by `--site-id` has no manifest
     /// for this domain.
     ManifestMismatch,
-    /// `writeEnvFile`: the file's current content is not the one the caller
+    /// `writeEnvFile`/`writeFile`: the file's current content is not the one the caller
     /// read (`expectedHash`).
     HashMismatch,
     /// `writeEnvFile`/`quarantineFile`: the target exists but is not a

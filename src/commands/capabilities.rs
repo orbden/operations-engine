@@ -320,6 +320,7 @@ pub const OPERATIONS: &[&str] = &[
     "docker.imageRemove",
     "docker.volumeRemove",
     "site.writeEnvFile",
+    "site.writeFile",
     "site.quarantineFile",
     "site.phpInfoSession",
     "site.probe",

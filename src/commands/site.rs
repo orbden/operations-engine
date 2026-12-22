@@ -133,7 +133,17 @@ pub fn run(command: SiteCommand) -> Result<Response, ResponseBuildError> {
             request_file,
             request_id,
             idempotency_key,
-        } => write_env_file(&request_file, &request_id, idempotency_key.as_deref()),
+        } => write_env_file(
+            &request_file,
+            &request_id,
+            idempotency_key.as_deref(),
+            false,
+        ),
+        SiteCommand::WriteFile {
+            request_file,
+            request_id,
+            idempotency_key,
+        } => write_env_file(&request_file, &request_id, idempotency_key.as_deref(), true),
         SiteCommand::PhpInfoSession {
             action,
             directory,
@@ -1052,46 +1062,63 @@ fn remove_root(
     }
 }
 
+/// `site.writeEnvFile` (`any_name` false) and `site.writeFile` (true).
 fn write_env_file(
     request_file: &std::path::Path,
     request_id: &str,
     idempotency_key: Option<&str>,
+    any_name: bool,
 ) -> Result<Response, ResponseBuildError> {
     #[cfg(unix)]
     {
-        use crate::site_file::{ENV_OPERATION, EnvRequest};
+        use crate::site_file::{ENV_OPERATION, EnvRequest, FILE_OPERATION};
+        let operation = if any_name {
+            FILE_OPERATION
+        } else {
+            ENV_OPERATION
+        };
 
         let json = match crate::commands::read_root_owned_content_file(request_file) {
             Ok(json) => json,
             Err(_) => {
                 return Ok(Response::failure(
-                    ENV_OPERATION,
+                    operation,
                     ErrorCode::InvalidInput,
                     "request-file must be a root-owned regular file",
                 ));
             }
         };
-        let request = match EnvRequest::parse(&json, request_id, idempotency_key) {
+        let parsed = if any_name {
+            EnvRequest::parse_file(&json, request_id, idempotency_key)
+        } else {
+            EnvRequest::parse(&json, request_id, idempotency_key)
+        };
+        let request = match parsed {
             Ok(request) => request,
             Err(error) => {
                 return Ok(Response::failure(
-                    ENV_OPERATION,
+                    operation,
                     ErrorCode::InvalidInput,
                     error.message(),
                 ));
             }
         };
-        run_site_root(ENV_OPERATION, |engine_state, config| {
+        run_site_root(operation, |engine_state, config| {
             crate::site_file::write_env_file(engine_state, &config.content_roots, &request)
         })
     }
     #[cfg(not(unix))]
     {
         let _ = (request_file, request_id, idempotency_key);
+        let operation = if any_name {
+            "site.writeFile"
+        } else {
+            "site.writeEnvFile"
+        };
         Ok(Response::failure(
-            "site.writeEnvFile",
+            operation,
             ErrorCode::UnsupportedPlatform,
-            "site.writeEnvFile requires a Unix host",
+            "the file write requires a Unix host",
         ))
     }
 }

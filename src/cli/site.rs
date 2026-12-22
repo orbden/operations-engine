@@ -162,6 +162,17 @@ pub enum SiteCommand {
         #[arg(long = "idempotency-key")]
         idempotency_key: Option<String>,
     },
+    /// Replace a file of any name below a site directory of a content root,
+    /// like `write-env-file` (atomic, keeps owner and mode, optional
+    /// `expectedHash`). The content comes from a root-owned request file.
+    WriteFile {
+        #[arg(long = "request-file")]
+        request_file: PathBuf,
+        #[arg(long = "request-id")]
+        request_id: String,
+        #[arg(long = "idempotency-key")]
+        idempotency_key: Option<String>,
+    },
     /// Start or end a phpinfo session in a site directory: a
     /// `_phpinfo_<token>.php` page that expires and deletes itself.
     PhpInfoSession {
@@ -463,6 +474,7 @@ impl SiteCommand {
             Self::PrepareRoot { .. } => "site.prepareRoot",
             Self::RemoveRoot { .. } => "site.removeRoot",
             Self::WriteEnvFile { .. } => "site.writeEnvFile",
+            Self::WriteFile { .. } => "site.writeFile",
             Self::QuarantineFile { .. } => "site.quarantineFile",
             Self::PhpInfoSession { .. } => "site.phpInfoSession",
             Self::ReleaseRoot { .. } => "site.releaseRoot",

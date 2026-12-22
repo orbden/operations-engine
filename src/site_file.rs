@@ -1,4 +1,5 @@
-//! `site.writeEnvFile` and `site.quarantineFile` (milestone 072): the two
+//! `site.writeEnvFile`, `site.writeFile` (the same write for a file of any
+//! name) and `site.quarantineFile` (milestone 072): the two
 //! single-file operations on a site's content directory that the control
 //! panel used to run as a raw `base64 -d > path` (`env_write`) and a raw
 //! `sudo mv` into `/var/quarantine` (`malware_quarantine`).
@@ -71,6 +72,7 @@ use crate::{
 };
 
 pub const ENV_OPERATION: &str = "site.writeEnvFile";
+pub const FILE_OPERATION: &str = "site.writeFile";
 pub const QUARANTINE_OPERATION: &str = "site.quarantineFile";
 pub const PHPINFO_OPERATION: &str = "site.phpInfoSession";
 
@@ -156,6 +158,9 @@ struct RawEnvRequest {
 }
 
 pub struct EnvRequest {
+    /// `site.writeEnvFile` (env file names only) or `site.writeFile` (any
+    /// file name); the rest of the write is the same.
+    pub operation: &'static str,
     pub path: PathBuf,
     content: Vec<u8>,
     pub expected_hash: Option<ConfigHash>,
@@ -174,6 +179,24 @@ impl std::fmt::Debug for EnvRequest {
 
 impl EnvRequest {
     pub fn parse(json: &str, request_id: &str, key: Option<&str>) -> Result<Self, RequestError> {
+        Self::parse_for(ENV_OPERATION, json, request_id, key)
+    }
+
+    /// `site.writeFile`: the same request for a file of any name.
+    pub fn parse_file(
+        json: &str,
+        request_id: &str,
+        key: Option<&str>,
+    ) -> Result<Self, RequestError> {
+        Self::parse_for(FILE_OPERATION, json, request_id, key)
+    }
+
+    fn parse_for(
+        operation: &'static str,
+        json: &str,
+        request_id: &str,
+        key: Option<&str>,
+    ) -> Result<Self, RequestError> {
         let raw: RawEnvRequest =
             serde_json::from_str(json).map_err(|_| RequestError::InvalidRequest)?;
         let path = parse_path(&raw.path)?;
@@ -181,7 +204,7 @@ impl EnvRequest {
             .file_name()
             .and_then(OsStr::to_str)
             .ok_or(RequestError::InvalidPath)?;
-        if !is_env_file_name(name) {
+        if operation == ENV_OPERATION && !is_env_file_name(name) {
             return Err(RequestError::InvalidFileName);
         }
         if raw.content.len() > MAX_CONTENT_BYTES || raw.content.contains('\0') {
@@ -195,6 +218,7 @@ impl EnvRequest {
             .map_err(|_| RequestError::InvalidHash)?;
         let (request_id, idempotency_key) = parse_ids(request_id, key)?;
         Ok(Self {
+            operation,
             path: path.to_owned(),
             content: raw.content.into_bytes(),
             expected_hash,
@@ -369,7 +393,8 @@ pub(crate) fn open_parent(
     Ok((dir, file.clone()))
 }
 
-/// Writes `request.content` to the env file, replacing it atomically.
+/// Writes `request.content` to the file (an env file for `site.writeEnvFile`,
+/// any file for `site.writeFile`), replacing it atomically.
 pub fn write_env_file(
     engine_state: &ManagedRoot,
     content_roots: &[TrustedRoot],
@@ -380,7 +405,7 @@ pub fn write_env_file(
     transact_in(
         SCOPE,
         engine_state,
-        ENV_OPERATION,
+        req.operation,
         req.request_id,
         req.idempotency_key.as_ref(),
         &[lock.as_path()],
@@ -395,7 +420,7 @@ fn write_env(
 ) -> Result<EnvResult, Error> {
     let (parent, name) = open_parent(content_root, names)?;
     let text_name = name.as_path().to_string_lossy().into_owned();
-    if !is_env_file_name(&text_name) {
+    if req.operation == ENV_OPERATION && !is_env_file_name(&text_name) {
         return Err(Error::OutsideContentRoot);
     }
 
