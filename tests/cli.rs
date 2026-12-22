@@ -247,6 +247,7 @@ fn capabilities_describe_only_implemented_operations() {
             "docker.imageRemove",
             "docker.volumeRemove",
             "site.writeEnvFile",
+            "site.writeFile",
             "site.quarantineFile",
             "site.phpInfoSession",
             "site.probe",
