@@ -19,8 +19,9 @@
 
 use crate::{
     db_restore::{ContainerName, RestoreRequestError},
-    drupal_site,
+    drupal_site::{self, DrupalSiteIdentity},
     drupal_update::composer_reason::ComposerReason,
+    drupal_watchdog::{self, SiteError},
     error::ErrorCode,
     filesystem::ManagedRoot,
     mutation::preflight,
@@ -120,6 +121,15 @@ struct Plan {
     state: Option<String>,
     /// Seconds for `automated-cron` (default `0` = off); forbidden otherwise.
     interval: Option<u32>,
+    /// One site of a multisite project; accepted for `cache-rebuild` only.
+    site: Option<SitePlan>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct SitePlan {
+    host: String,
+    directory: String,
 }
 
 #[derive(Clone, Debug)]
@@ -133,6 +143,8 @@ pub struct Request {
     /// Host passed to Drush as `--uri` for one site of a multisite project.
     /// Set only by a caller that validated it against `sites.php`.
     site_host: Option<String>,
+    /// The `sites/<directory>` the host must map to (set with `site_host`).
+    site_directory: Option<String>,
     pub request_id: RequestId,
     pub idempotency_key: Option<IdempotencyKey>,
 }
@@ -143,6 +155,7 @@ pub enum RequestError {
     InvalidState,
     InvalidInterval,
     InvalidRoot,
+    InvalidSite,
     InvalidContainer,
     InvalidRequestId,
     InvalidIdempotencyKey,
@@ -175,6 +188,18 @@ impl Request {
         if plan.interval.is_some() && kind != "automated-cron" {
             return Err(RequestError::InvalidInterval);
         }
+        // Only the cache rebuild is unlocked for one site of a multisite
+        // project; every other action stays single-site.
+        let site = match plan.site {
+            None => None,
+            Some(site) if kind == "cache-rebuild" => {
+                drupal_site::check_host(&site.host).map_err(|_| RequestError::InvalidSite)?;
+                drupal_site::check_directory(&site.directory)
+                    .map_err(|_| RequestError::InvalidSite)?;
+                Some(site)
+            }
+            Some(_) => return Err(RequestError::InvalidSite),
+        };
         let action = match (kind, plan.state.as_deref()) {
             ("automated-cron", None) => {
                 let interval = plan.interval.unwrap_or(0);
@@ -208,7 +233,8 @@ impl Request {
             document_root,
             uid: plan.uid,
             gid: plan.gid,
-            site_host: None,
+            site_host: site.as_ref().map(|site| site.host.clone()),
+            site_directory: site.map(|site| site.directory),
             request_id: RequestId::parse(request_id).map_err(|_| RequestError::InvalidRequestId)?,
             idempotency_key: key
                 .map(IdempotencyKey::parse)
@@ -289,6 +315,8 @@ pub enum Error {
     Preflight(preflight::Error),
     ReplayInProgress,
     ResourceBusy,
+    /// The named site could not be confirmed; nothing was changed.
+    Site(SiteError),
     Cancelled,
     Run(process::ProcessRunError),
     Rejected(SubprocessDiagnostics),
@@ -363,6 +391,13 @@ impl Error {
             Self::Preflight(preflight::Error::Lock(_)) | Self::ResourceBusy => (
                 ErrorCode::Conflict,
                 "another operation is already in progress for this site".into(),
+            ),
+            Self::Site(error) => (
+                ErrorCode::InvalidInput,
+                format!(
+                    "{}; nothing was changed",
+                    error.message().trim_end_matches("; nothing was read")
+                ),
             ),
             Self::ReplayInProgress => (
                 ErrorCode::Conflict,
@@ -1144,6 +1179,48 @@ fn run_drush_action(
     }
 }
 
+/// The identity of the requested site, from the static `sites.php` map; the
+/// directory must be the one the host maps to.
+fn resolve_site(req: &Request) -> Result<Option<DrupalSiteIdentity>, Error> {
+    let (Some(host), Some(directory)) = (&req.site_host, &req.site_directory) else {
+        return Ok(None);
+    };
+    let site = |e: drupal_site::Error| Error::Site(SiteError::from(e));
+    let map = drupal_site::read_sites_map(&req.document_root).map_err(site)?;
+    let identity = DrupalSiteIdentity::resolve(&req.document_root, &map, host).map_err(site)?;
+    if identity.directory() != directory {
+        return Err(Error::Site(SiteError::DirectoryMismatch));
+    }
+    Ok(Some(identity))
+}
+
+/// Drush, run with `--uri=<host>`, must select that same `sites/<directory>`
+/// with a connected database before anything is changed.
+fn verify_site(
+    ctx: &Context<'_>,
+    req: &Request,
+    identity: &DrupalSiteIdentity,
+    cancel: &CancellationToken,
+) -> Result<(), Error> {
+    let status = drush(
+        ctx,
+        req,
+        &["status", "--fields=site,db-name,db-status", "--format=json"],
+        READ_TIMEOUT,
+        cancel,
+    )?;
+    let conf = drush(
+        ctx,
+        req,
+        &["sql:conf", "--format=json"],
+        READ_TIMEOUT,
+        cancel,
+    )?;
+    drupal_watchdog::verify_drush(identity, &status, &conf)
+        .map(|_| ())
+        .map_err(Error::Site)
+}
+
 pub fn execute(
     ctx: &Context<'_>,
     req: &Request,
@@ -1163,10 +1240,23 @@ pub fn execute(
             .create_dir_all(&SiteRelativePath::parse(child).unwrap())
             .map_err(Error::Io)?;
     }
+    // The named site is read from `sites.php` as text before any lock.
+    let identity = resolve_site(req)?;
     // Project lock, then (once a request names a site) the site lock.
     let _resource_lock =
         drupal_site::acquire_locks(ctx.engine_state, &req.project_root, None, req.request_id)
             .map_err(|_| Error::ResourceBusy)?;
+    let _site_lock = match &identity {
+        Some(identity) => Some(
+            resource_lock::acquire(
+                ctx.engine_state,
+                &req.document_root.join(identity.relative_path()),
+                req.request_id,
+            )
+            .map_err(|_| Error::ResourceBusy)?,
+        ),
+        None => None,
+    };
 
     let operation = req.action.operation();
     let admitted = match preflight::run(
@@ -1195,7 +1285,11 @@ pub fn execute(
         ));
     }
 
-    let outcome = match run_action(ctx, req, cancel) {
+    let verified = match &identity {
+        Some(identity) => verify_site(ctx, req, identity, cancel),
+        None => Ok(()),
+    };
+    let outcome = match verified.and_then(|()| run_action(ctx, req, cancel)) {
         Ok(value) => value,
         Err(error) => return Err(fail(&scope, &state_path, &audit_path, state, error)),
     };

@@ -1080,3 +1080,176 @@ fn drupal_action_e2e() {
     .unwrap();
     assert_eq!(off.maintenance_mode, Some(false));
 }
+
+fn site_request(kind: &str, root: &std::path::Path, site: &str) -> Result<Request, RequestError> {
+    Request::parse(
+        kind,
+        &format!(
+            r#"{{"container":"runtime-1","projectRoot":"{r}","documentRoot":"{r}/web","uid":1000,"gid":1000,"site":{site}}}"#,
+            r = root.display()
+        ),
+        ID,
+        None,
+    )
+}
+
+#[test]
+fn site_is_accepted_for_the_cache_rebuild_only_and_validated() {
+    let root = std::path::Path::new("/var/www/site");
+    let good = r#"{"host":"shop.test","directory":"shop"}"#;
+    for (kind, site, ok) in [
+        ("cache-rebuild", good, true),
+        ("cron-run", good, false),
+        ("maintenance", good, false),
+        ("update-db", good, false),
+        (
+            "cache-rebuild",
+            r#"{"host":"shop.test","directory":"../x"}"#,
+            false,
+        ),
+        (
+            "cache-rebuild",
+            r#"{"host":"shop test","directory":"shop"}"#,
+            false,
+        ),
+        ("cache-rebuild", r#"{"host":"shop.test"}"#, false),
+        (
+            "cache-rebuild",
+            r#"{"host":"shop.test","directory":"shop","x":1}"#,
+            false,
+        ),
+    ] {
+        let got = site_request(kind, root, site).is_ok();
+        assert_eq!(got, ok, "{kind} {site}");
+    }
+}
+
+fn multisite_root(directory: &std::path::Path, map: &str) -> std::path::PathBuf {
+    let root = directory.join("site");
+    fs::create_dir_all(root.join("web/sites/shop")).unwrap();
+    fs::write(root.join("web/sites/sites.php"), map).unwrap();
+    root.canonicalize().unwrap()
+}
+
+fn site_docker(directory: &std::path::Path, selected: &str) -> String {
+    let log = directory.join("drush.log");
+    let path = directory.join("fake-docker");
+    fs::write(
+        &path,
+        format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{log}'\ncase \"$*\" in\n\
+             *sql:conf*) echo '{{\"driver\":\"mysql\",\"database\":\"d\",\"prefix\":\"\"}}' ;;\n\
+             *status*) echo '{{\"site\":\"{selected}\",\"db-name\":\"d\",\"db-status\":\"Connected\"}}' ;;\nesac\nexit 0\n",
+            log = log.display(),
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    path.to_string_lossy().into_owned()
+}
+
+fn run_site(
+    dir: &std::path::Path,
+    map: &str,
+    selected: &str,
+    site: &str,
+) -> Result<ActionResult, Error> {
+    let root = multisite_root(dir, map);
+    let docker = site_docker(dir, selected);
+    let state_dir = dir.join("state");
+    fs::create_dir_all(&state_dir).unwrap();
+    let state = managed(&state_dir);
+    let ctx = Context {
+        engine_state: &state,
+        docker_program: &docker,
+        tools_dir: dir,
+        backup_root: &state,
+    };
+    let req = site_request("cache-rebuild", &root, site).unwrap();
+    execute(&ctx, &req, &CancellationToken::default())
+}
+
+#[test]
+fn a_confirmed_site_is_rebuilt_with_its_uri() {
+    let dir = tempfile::tempdir().unwrap();
+    let site = r#"{"host":"shop.test","directory":"shop"}"#;
+    let result = run_site(
+        dir.path(),
+        "<?php\n$sites['shop.test'] = 'shop';\n",
+        "sites/shop",
+        site,
+    )
+    .unwrap();
+    assert_eq!(result.action, "cacheRebuild");
+    let recorded = log(dir.path());
+    assert!(recorded.contains("--uri=shop.test"), "{recorded}");
+    assert!(recorded.contains("cache:rebuild"), "{recorded}");
+}
+
+#[test]
+fn an_unconfirmed_site_changes_nothing() {
+    let map = "<?php\n$sites['shop.test'] = 'shop';\n";
+    for (map, selected, site, label) in [
+        (
+            map,
+            "sites/shop",
+            r#"{"host":"shop.test","directory":"default"}"#,
+            "directory",
+        ),
+        (
+            map,
+            "sites/shop",
+            r#"{"host":"other.test","directory":"shop"}"#,
+            "unmapped",
+        ),
+        (
+            map,
+            "sites/default",
+            r#"{"host":"shop.test","directory":"shop"}"#,
+            "drush selected other",
+        ),
+        (
+            "<?php\ninclude 'x.php';\n",
+            "sites/shop",
+            r#"{"host":"shop.test","directory":"shop"}"#,
+            "dynamic",
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let error = run_site(dir.path(), map, selected, site).unwrap_err();
+        assert!(matches!(error, Error::Site(_)), "{label}: {error:?}");
+        assert!(!log(dir.path()).contains("cache:rebuild"), "{label}");
+        assert_eq!(error.protocol().0, ErrorCode::InvalidInput, "{label}");
+    }
+}
+
+#[test]
+fn a_busy_site_lock_refuses_the_request() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = multisite_root(dir.path(), "<?php\n$sites['shop.test'] = 'shop';\n");
+    let state_dir = dir.path().join("state");
+    fs::create_dir_all(&state_dir).unwrap();
+    let state = managed(&state_dir);
+    let _held = resource_lock::acquire(
+        &state,
+        &root.join("web/sites/shop"),
+        RequestId::parse(ID2).unwrap(),
+    )
+    .unwrap();
+    let docker = site_docker(dir.path(), "sites/shop");
+    let ctx = Context {
+        engine_state: &state,
+        docker_program: &docker,
+        tools_dir: dir.path(),
+        backup_root: &state,
+    };
+    let req = site_request(
+        "cache-rebuild",
+        &root,
+        r#"{"host":"shop.test","directory":"shop"}"#,
+    )
+    .unwrap();
+    let error = execute(&ctx, &req, &CancellationToken::default()).unwrap_err();
+    assert!(matches!(error, Error::ResourceBusy), "{error:?}");
+    assert!(!log(dir.path()).contains("cache:rebuild"));
+}
