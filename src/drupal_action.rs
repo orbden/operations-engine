@@ -188,11 +188,12 @@ impl Request {
         if plan.interval.is_some() && kind != "automated-cron" {
             return Err(RequestError::InvalidInterval);
         }
-        // Only the cache rebuild is unlocked for one site of a multisite
-        // project; every other action stays single-site.
+        // The cache rebuild, the cron run and the maintenance mode are unlocked
+        // for one site of a multisite project; every other action stays
+        // single-site.
         let site = match plan.site {
             None => None,
-            Some(site) if kind == "cache-rebuild" => {
+            Some(site) if matches!(kind, "cache-rebuild" | "cron-run" | "maintenance") => {
                 drupal_site::check_host(&site.host).map_err(|_| RequestError::InvalidSite)?;
                 drupal_site::check_directory(&site.directory)
                     .map_err(|_| RequestError::InvalidSite)?;

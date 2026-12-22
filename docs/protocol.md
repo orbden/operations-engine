@@ -1025,14 +1025,15 @@ maintenance mode read back (for `maintenance`) and the completion time. The
 operations are transaction/audit recorded and replay their outcome for a
 retried request with the same idempotency key.
 
-`cache-rebuild` alone also accepts `site: {"host", "directory"}` for one site of
+`cache-rebuild` also accepts `site: {"host", "directory"}` for one site of
 a multisite project (advertised as `features.drupalCacheRebuildSite`). The
 site is confirmed like `drupal.watchdog` does (static `sites.php` of plain
 `$sites['host'] = 'dir';` lines, `directory` is the one mapped to `host`, Drush
 run with `--uri=<host>` selects `sites/<directory>` with a connected database)
 before anything runs, under the project lock and then the lock of
 `sites/<directory>`; otherwise the request fails with `INVALID_INPUT` and a
-message ending `nothing was changed`. Every other Drupal action refuses `site`.
+message ending `nothing was changed`. `cron-run` and `maintenance` take `site` the same way
+(advertised as `features.drupalCronMaintenanceSite`). Every other Drupal action refuses `site`.
 
 ## `drupal.automatedCron`
 

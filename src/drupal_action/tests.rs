@@ -1094,14 +1094,15 @@ fn site_request(kind: &str, root: &std::path::Path, site: &str) -> Result<Reques
 }
 
 #[test]
-fn site_is_accepted_for_the_cache_rebuild_only_and_validated() {
+fn site_is_accepted_for_three_actions_only_and_validated() {
     let root = std::path::Path::new("/var/www/site");
     let good = r#"{"host":"shop.test","directory":"shop"}"#;
     for (kind, site, ok) in [
         ("cache-rebuild", good, true),
-        ("cron-run", good, false),
-        ("maintenance", good, false),
+        ("cron-run", good, true),
         ("update-db", good, false),
+        ("install-drush", good, false),
+        ("automated-cron", good, false),
         (
             "cache-rebuild",
             r#"{"host":"shop.test","directory":"../x"}"#,
@@ -1122,6 +1123,12 @@ fn site_is_accepted_for_the_cache_rebuild_only_and_validated() {
         let got = site_request(kind, root, site).is_ok();
         assert_eq!(got, ok, "{kind} {site}");
     }
+}
+
+#[test]
+fn maintenance_takes_a_site_with_its_state() {
+    let body = r#"{"container":"runtime-1","projectRoot":"/var/www/site","documentRoot":"/var/www/site/web","uid":1000,"gid":1000,"state":"on","site":{"host":"shop.test","directory":"shop"}}"#;
+    assert!(Request::parse("maintenance", body, ID, None).is_ok());
 }
 
 fn multisite_root(directory: &std::path::Path, map: &str) -> std::path::PathBuf {

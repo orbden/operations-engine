@@ -47,6 +47,9 @@ struct Features {
     /// `drupal.cacheRebuild` accepts `site` (`{host, directory}`) for one site
     /// of a multisite project. Without this field the engine rejects the key.
     drupal_cache_rebuild_site: bool,
+    /// `drupal.cronRun` and `drupal.maintenance` accept `site` like
+    /// `drupal.cacheRebuild`. Without this field the engine rejects the key.
+    drupal_cron_maintenance_site: bool,
     /// `joomla.updateCore` accepts `allowMajor` to confirm an update to the
     /// next major version. Without this field the engine rejects the key.
     joomla_update_major: bool,
@@ -374,6 +377,7 @@ pub fn run() -> Result<Response, ResponseBuildError> {
                 drupal_watchdog_site: true,
                 drupal_update_site: true,
                 drupal_cache_rebuild_site: true,
+                drupal_cron_maintenance_site: true,
                 joomla_update_major: true,
                 debug_log_gzip: true,
                 backup_import_applications: &["wordpress", "joomla", "drupal"],
