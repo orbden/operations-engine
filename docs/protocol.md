@@ -1670,13 +1670,16 @@ database and its role first. The response is that of `node.deployApp`.
 ## `cms.maintenance`
 
 `cms maintenance` takes a root-owned JSON request `{kind, state, container,
-projectRoot, uid, gid}` where `kind` is `joomla` or `laravel` and `state` is
+projectRoot, uid, gid}` where `kind` is `joomla`, `laravel` or (with
+`features.cmsMaintenanceMagento`) `magento`, and `state` is
 `on` (site offline) or `off`; unknown fields, other kinds and any other state
 are rejected. After checking the CMS entry point (`cli/joomla.php`, `artisan`;
 `invalid_input` otherwise) the engine runs a fixed argv as the site user
 inside the site's container from the project root: Joomla `php cli/joomla.php
 site:down|site:up` (Joomla edits `configuration.php` itself), Laravel `php
-artisan down --secret=<token>|up`. Nothing is run when the project is already
+artisan down --secret=<token>|up`, Magento `php bin/magento
+maintenance:enable|maintenance:disable` (read back from
+`var/.maintenance.flag`). Nothing is run when the project is already
 in the requested mode. The mode is read back (`offline` in `configuration.php`;
 `storage/framework/down`) and anything but the requested mode fails with
 `SUBPROCESS_FAILED`, so an unreadable state is never reported as done. The

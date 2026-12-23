@@ -12,6 +12,9 @@
 //!   `storage/framework/down`, so a project that keeps its maintenance state
 //!   in the cache driver is reported as a mismatch, never as OK.
 //!
+//! * `magento`: `php bin/magento maintenance:enable` / `maintenance:disable`.
+//!   The state is read back from the flag file `var/.maintenance.flag`.
+//!
 //! The argv is fixed per kind; the caller supplies only the kind, an explicit
 //! `on`/`off` and the validated container/root/UID/GID. Commands run as the
 //! site user, never root, inside the site's runtime container from the project
@@ -53,6 +56,7 @@ const SECRET_LEN: usize = 32;
 pub enum Kind {
     Joomla,
     Laravel,
+    Magento,
 }
 
 impl Kind {
@@ -60,6 +64,7 @@ impl Kind {
         match value {
             "joomla" => Some(Self::Joomla),
             "laravel" => Some(Self::Laravel),
+            "magento" => Some(Self::Magento),
             _ => None,
         }
     }
@@ -68,6 +73,7 @@ impl Kind {
         match self {
             Self::Joomla => "joomla",
             Self::Laravel => "laravel",
+            Self::Magento => "magento",
         }
     }
 
@@ -76,6 +82,7 @@ impl Kind {
         match self {
             Self::Joomla => "./cli/joomla.php",
             Self::Laravel => "./artisan",
+            Self::Magento => "./bin/magento",
         }
     }
 }
@@ -374,6 +381,21 @@ fn laravel_down(
     )?))
 }
 
+/// Magento keeps its maintenance state in the flag file `var/.maintenance.flag`.
+fn magento_down(
+    ctx: &Context<'_>,
+    req: &Request,
+    cancel: &CancellationToken,
+) -> Result<bool, Error> {
+    Ok(exited_ok(&container_exec(
+        ctx,
+        req,
+        &["test", "-f", "./var/.maintenance.flag"],
+        CHECK_TIMEOUT,
+        cancel,
+    )?))
+}
+
 /// 32 alphanumeric characters from the kernel's random source.
 fn new_secret() -> Result<String, Error> {
     crate::util::random_alnum(SECRET_LEN).map_err(|_| Error::Entropy)
@@ -457,6 +479,36 @@ fn run_laravel(ctx: &Context<'_>, req: &Request, cancel: &CancellationToken) -> 
     })
 }
 
+fn run_magento(ctx: &Context<'_>, req: &Request, cancel: &CancellationToken) -> Result<Ran, Error> {
+    let before = magento_down(ctx, req, cancel)?;
+    if before != req.enabled {
+        let command = if req.enabled {
+            "maintenance:enable"
+        } else {
+            "maintenance:disable"
+        };
+        checked(
+            ctx,
+            container_exec(
+                ctx,
+                req,
+                &["php", "bin/magento", command, "--no-interaction"],
+                RUN_TIMEOUT,
+                cancel,
+            )?,
+        )?;
+    }
+    let mode = magento_down(ctx, req, cancel)?;
+    if mode != req.enabled {
+        return Err(Error::StateMismatch);
+    }
+    Ok(Ran {
+        mode,
+        changed: before != req.enabled,
+        secret: None,
+    })
+}
+
 fn run(ctx: &Context<'_>, req: &Request, cancel: &CancellationToken) -> Result<Ran, Error> {
     let kind = req.kind;
     if !exited_ok(&container_exec(
@@ -471,6 +523,7 @@ fn run(ctx: &Context<'_>, req: &Request, cancel: &CancellationToken) -> Result<R
     match kind {
         Kind::Joomla => run_joomla(ctx, req, cancel),
         Kind::Laravel => run_laravel(ctx, req, cancel),
+        Kind::Magento => run_magento(ctx, req, cancel),
     }
 }
 
@@ -648,10 +701,11 @@ mod tests {
 printf '%s\n' "$*" >> '{log}'
 case "$*" in
   *" test -f ./storage/framework/down"*) [ -f '{flag}' ]; exit $? ;;
+  *" test -f ./var/.maintenance.flag"*) [ -f '{flag}' ]; exit $? ;;
   *" test -f "*) exit {entry} ;;
   *"grep -E"*) if [ -f '{flag}' ]; then echo "public \$offline = true;"; else echo "public \$offline = false;"; fi; exit 0 ;;
-  *" artisan down "*|*"site:down"*) {flip} '{flag}'; exit 0 ;;
-  *" artisan up "*|*"site:up"*) {unflip} '{flag}'; exit 0 ;;
+  *" artisan down "*|*"site:down"*|*"maintenance:enable"*) {flip} '{flag}'; exit 0 ;;
+  *" artisan up "*|*"site:up"*|*"maintenance:disable"*) {unflip} '{flag}'; exit 0 ;;
 esac
 exit 0
 "#,
@@ -822,6 +876,55 @@ exit 0
             panic!("Joomla issues no token")
         };
         assert!(!public.maintenance_mode && public.changed);
+    }
+
+    #[test]
+    fn magento_runs_its_console_and_reads_the_flag_file_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let docker = fake_docker(dir.path(), true, false);
+        let state = managed(dir.path());
+        let ctx = Context {
+            engine_state: &state,
+            docker_program: &docker,
+        };
+        let Done::Plain(public) = execute(
+            &ctx,
+            &request("magento", "on", ID, None),
+            &CancellationToken::default(),
+        )
+        .unwrap() else {
+            panic!("Magento issues no token")
+        };
+        assert!(public.maintenance_mode && public.changed && !public.secret_issued);
+        assert!(
+            log(dir.path())
+                .contains("runtime-1 php bin/magento maintenance:enable --no-interaction")
+        );
+        let Done::Plain(public) = execute(
+            &ctx,
+            &request("magento", "off", ID2, None),
+            &CancellationToken::default(),
+        )
+        .unwrap() else {
+            panic!("Magento issues no token")
+        };
+        assert!(!public.maintenance_mode && public.changed);
+        // Broken command: the flag did not change, so it is never reported ok.
+        let broken = tempfile::tempdir().unwrap();
+        let docker = fake_docker(broken.path(), true, true);
+        let state = managed(broken.path());
+        let ctx = Context {
+            engine_state: &state,
+            docker_program: &docker,
+        };
+        assert!(matches!(
+            execute(
+                &ctx,
+                &request("magento", "on", ID, None),
+                &CancellationToken::default()
+            ),
+            Err(Error::StateMismatch)
+        ));
     }
 
     #[test]
