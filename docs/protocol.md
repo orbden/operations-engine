@@ -1671,7 +1671,7 @@ database and its role first. The response is that of `node.deployApp`.
 
 `cms maintenance` takes a root-owned JSON request `{kind, state, container,
 projectRoot, uid, gid}` where `kind` is `joomla`, `laravel` or (with
-`features.cmsMaintenanceMagento`) `magento`, and `state` is
+`features.cmsMaintenanceMagento` / `features.cmsMaintenanceCraft`) `magento` / `craft`, and `state` is
 `on` (site offline) or `off`; unknown fields, other kinds and any other state
 are rejected. After checking the CMS entry point (`cli/joomla.php`, `artisan`;
 `invalid_input` otherwise) the engine runs a fixed argv as the site user
@@ -1679,7 +1679,9 @@ inside the site's container from the project root: Joomla `php cli/joomla.php
 site:down|site:up` (Joomla edits `configuration.php` itself), Laravel `php
 artisan down --secret=<token>|up`, Magento `php bin/magento
 maintenance:enable|maintenance:disable` (read back from
-`var/.maintenance.flag`). Nothing is run when the project is already
+`var/.maintenance.flag`), Craft `php craft off|on` (read back with
+`php craft project-config/get system.live`; Craft refuses when `isSystemLive`
+is fixed in its config). Nothing is run when the project is already
 in the requested mode. The mode is read back (`offline` in `configuration.php`;
 `storage/framework/down`) and anything but the requested mode fails with
 `SUBPROCESS_FAILED`, so an unreadable state is never reported as done. The

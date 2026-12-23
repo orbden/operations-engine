@@ -57,6 +57,8 @@ struct Features {
     /// `cms.maintenance` accepts the kind `magento` (flag file
     /// `var/.maintenance.flag`). Without this field the engine rejects it.
     cms_maintenance_magento: bool,
+    /// `cms.maintenance` accepts the kind `craft`.
+    cms_maintenance_craft: bool,
     /// `drupal.cacheRebuild` accepts `site` (`{host, directory}`) for one site
     /// of a multisite project. Without this field the engine rejects the key.
     drupal_cache_rebuild_site: bool,
@@ -392,6 +394,7 @@ pub fn run() -> Result<Response, ResponseBuildError> {
                 drupal_update_project: true,
                 cms_clear_cache_kinds: true,
                 cms_maintenance_magento: true,
+                cms_maintenance_craft: true,
                 drupal_cache_rebuild_site: true,
                 drupal_cron_maintenance_site: true,
                 joomla_update_major: true,

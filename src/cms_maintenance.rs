@@ -15,6 +15,12 @@
 //! * `magento`: `php bin/magento maintenance:enable` / `maintenance:disable`.
 //!   The state is read back from the flag file `var/.maintenance.flag`.
 //!
+//! * `craft`: `php craft off` / `php craft on` (Craft keeps `system.live` in
+//!   its project config in the database, without writing the YAML). The state
+//!   is read back with `php craft project-config/get system.live`; a site
+//!   whose `isSystemLive` setting is fixed in the config file is refused by
+//!   Craft itself and reported as a failure.
+//!
 //! The argv is fixed per kind; the caller supplies only the kind, an explicit
 //! `on`/`off` and the validated container/root/UID/GID. Commands run as the
 //! site user, never root, inside the site's runtime container from the project
@@ -57,6 +63,7 @@ pub enum Kind {
     Joomla,
     Laravel,
     Magento,
+    Craft,
 }
 
 impl Kind {
@@ -65,6 +72,7 @@ impl Kind {
             "joomla" => Some(Self::Joomla),
             "laravel" => Some(Self::Laravel),
             "magento" => Some(Self::Magento),
+            "craft" => Some(Self::Craft),
             _ => None,
         }
     }
@@ -74,6 +82,7 @@ impl Kind {
             Self::Joomla => "joomla",
             Self::Laravel => "laravel",
             Self::Magento => "magento",
+            Self::Craft => "craft",
         }
     }
 
@@ -83,6 +92,7 @@ impl Kind {
             Self::Joomla => "./cli/joomla.php",
             Self::Laravel => "./artisan",
             Self::Magento => "./bin/magento",
+            Self::Craft => "./craft",
         }
     }
 }
@@ -396,6 +406,60 @@ fn magento_down(
     )?))
 }
 
+/// `system.live` printed by `project-config/get` as YAML: `true` (online) or
+/// `false` (offline). Anything else is unknown, never "online".
+pub(crate) fn craft_offline(stdout: &[u8]) -> Option<bool> {
+    match String::from_utf8_lossy(stdout).trim() {
+        "true" => Some(false),
+        "false" => Some(true),
+        _ => None,
+    }
+}
+
+fn read_craft_offline(
+    ctx: &Context<'_>,
+    req: &Request,
+    cancel: &CancellationToken,
+) -> Result<bool, Error> {
+    let output = checked(
+        ctx,
+        container_exec(
+            ctx,
+            req,
+            &["php", "craft", "project-config/get", "system.live"],
+            CHECK_TIMEOUT,
+            cancel,
+        )?,
+    )?;
+    craft_offline(&output.stdout.bytes).ok_or(Error::StateMismatch)
+}
+
+fn run_craft(ctx: &Context<'_>, req: &Request, cancel: &CancellationToken) -> Result<Ran, Error> {
+    let before = read_craft_offline(ctx, req, cancel)?;
+    if before != req.enabled {
+        let command = if req.enabled { "off" } else { "on" };
+        checked(
+            ctx,
+            container_exec(
+                ctx,
+                req,
+                &["php", "craft", command, "--interactive=0"],
+                RUN_TIMEOUT,
+                cancel,
+            )?,
+        )?;
+    }
+    let mode = read_craft_offline(ctx, req, cancel)?;
+    if mode != req.enabled {
+        return Err(Error::StateMismatch);
+    }
+    Ok(Ran {
+        mode,
+        changed: before != req.enabled,
+        secret: None,
+    })
+}
+
 /// 32 alphanumeric characters from the kernel's random source.
 fn new_secret() -> Result<String, Error> {
     crate::util::random_alnum(SECRET_LEN).map_err(|_| Error::Entropy)
@@ -524,6 +588,7 @@ fn run(ctx: &Context<'_>, req: &Request, cancel: &CancellationToken) -> Result<R
         Kind::Joomla => run_joomla(ctx, req, cancel),
         Kind::Laravel => run_laravel(ctx, req, cancel),
         Kind::Magento => run_magento(ctx, req, cancel),
+        Kind::Craft => run_craft(ctx, req, cancel),
     }
 }
 
@@ -701,11 +766,12 @@ mod tests {
 printf '%s\n' "$*" >> '{log}'
 case "$*" in
   *" test -f ./storage/framework/down"*) [ -f '{flag}' ]; exit $? ;;
+  *"project-config/get system.live"*) if [ -f '{flag}' ]; then echo false; else echo true; fi; exit 0 ;;
   *" test -f ./var/.maintenance.flag"*) [ -f '{flag}' ]; exit $? ;;
   *" test -f "*) exit {entry} ;;
   *"grep -E"*) if [ -f '{flag}' ]; then echo "public \$offline = true;"; else echo "public \$offline = false;"; fi; exit 0 ;;
-  *" artisan down "*|*"site:down"*|*"maintenance:enable"*) {flip} '{flag}'; exit 0 ;;
-  *" artisan up "*|*"site:up"*|*"maintenance:disable"*) {unflip} '{flag}'; exit 0 ;;
+  *" artisan down "*|*"site:down"*|*"maintenance:enable"*|*" craft off "*) {flip} '{flag}'; exit 0 ;;
+  *" artisan up "*|*"site:up"*|*"maintenance:disable"*|*" craft on "*) {unflip} '{flag}'; exit 0 ;;
 esac
 exit 0
 "#,
@@ -925,6 +991,45 @@ exit 0
             ),
             Err(Error::StateMismatch)
         ));
+    }
+
+    #[test]
+    fn parses_the_craft_live_flag() {
+        assert_eq!(craft_offline(b"true\n\n"), Some(false));
+        assert_eq!(craft_offline(b"false\n"), Some(true));
+        assert_eq!(craft_offline(b"null\n"), None);
+        assert_eq!(craft_offline(b""), None);
+    }
+
+    #[test]
+    fn craft_runs_its_own_console_and_reads_the_state_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let docker = fake_docker(dir.path(), true, false);
+        let state = managed(dir.path());
+        let ctx = Context {
+            engine_state: &state,
+            docker_program: &docker,
+        };
+        let Done::Plain(public) = execute(
+            &ctx,
+            &request("craft", "on", ID, None),
+            &CancellationToken::default(),
+        )
+        .unwrap() else {
+            panic!("Craft issues no token")
+        };
+        assert!(public.maintenance_mode && public.changed);
+        assert!(log(dir.path()).contains("runtime-1 php craft off --interactive=0"));
+        let Done::Plain(public) = execute(
+            &ctx,
+            &request("craft", "off", ID2, None),
+            &CancellationToken::default(),
+        )
+        .unwrap() else {
+            panic!("Craft issues no token")
+        };
+        assert!(!public.maintenance_mode && public.changed);
+        assert!(log(dir.path()).contains("runtime-1 php craft on --interactive=0"));
     }
 
     #[test]
