@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # wcp-agent: bruteforce-guard
-# wcp-agent-version: 2.1.1
+# wcp-agent-version: 2.1.2
 # wcp-agent-description: Fail2Ban-style brute-force protection for wp-login and general Caddy abuse. Bans in the ingress Caddy (a `remote_ip` block every route imports) instead of iptables, since containerized (Docker bridge + published-port) traffic is NAT'd through DOCKER-USER/FORWARD, not INPUT, so classic fail2ban bans never actually apply. The ban list is applied by the Operations Engine (`ingress.applyBans`), never by editing route files.
 #
 # Run modes:
@@ -336,7 +336,14 @@ def apply_failed(code, message):
 # Cron runs only call the engine when the list differs from the last accepted
 # one; --apply-only (a manual unban) always does.
 if APPLY_ONLY or read_applied() != banned_ips:
-    with open(os.open(REQUEST_FILE, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:
+    # A fresh file every time: the engine refuses a request file that is not
+    # root-owned or is group/world-writable, and O_TRUNC would keep the mode
+    # of a file somebody else left behind.
+    try:
+        os.unlink(REQUEST_FILE)
+    except FileNotFoundError:
+        pass
+    with open(os.open(REQUEST_FILE, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600), "w") as f:
         json.dump({"bans": banned_ips}, f)
     try:
         proc = run_argv([ENGINE, "ingress", "apply-bans",
