@@ -49,6 +49,11 @@ struct Features {
     /// `planOnly` to list them) and a multisite update that names one `site`
     /// is refused. Without this field the engine rejects the keys.
     drupal_update_project: bool,
+    /// `cms.clearCache` accepts the kinds `shopware`, `prestashop`, `pimcore`,
+    /// `craft`, `typo3`, `flarum`, `magento`, `grav`, `concrete`, `moodle`,
+    /// `matomo` and `phpbb` besides `laravel`. Without this field the engine
+    /// rejects them.
+    cms_clear_cache_kinds: bool,
     /// `drupal.cacheRebuild` accepts `site` (`{host, directory}`) for one site
     /// of a multisite project. Without this field the engine rejects the key.
     drupal_cache_rebuild_site: bool,
@@ -382,6 +387,7 @@ pub fn run() -> Result<Response, ResponseBuildError> {
                 drupal_watchdog_site: true,
                 drupal_update_site: true,
                 drupal_update_project: true,
+                cms_clear_cache_kinds: true,
                 drupal_cache_rebuild_site: true,
                 drupal_cron_maintenance_site: true,
                 joomla_update_major: true,

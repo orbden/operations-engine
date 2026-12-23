@@ -1323,8 +1323,15 @@ regular files) and a replay returns it without deleting again. Advertised as
 ## `cms.clearCache`
 
 `cms clear-cache` takes a root-owned JSON request `{kind, container,
-projectRoot, uid, gid}` where `kind` is `laravel`; unknown fields and other
-kinds are rejected. After checking that `artisan` exists in the project root
+projectRoot, uid, gid}` where `kind` is `laravel` or, with
+`features.cmsClearCacheKinds`, one of `shopware`, `prestashop`, `pimcore`,
+`craft`, `typo3`, `flarum`, `magento`, `grav`, `concrete`, `moodle`, `matomo`
+or `phpbb` (each runs the CMS's own console cache command, fixed per kind:
+`bin/console cache:clear`, `pimcore:cache:clear`, `craft clear-caches/all`,
+`typo3 cache:flush`, `flarum cache:clear`, `magento cache:flush`, `grav
+clear-cache`, `concrete5 c5:clear-cache`, `admin/cli/purge_caches.php`,
+`console core:clear-caches`, `phpbbcli.php cache:purge`); unknown fields and other
+kinds are rejected. After checking that the kind's console file exists in the project root
 (`invalid_input` otherwise) the engine runs a fixed argv as the site user
 inside the site's container from the project root: `php artisan optimize:clear
 --no-interaction` (compiled files, config, route, view and event caches and
