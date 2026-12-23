@@ -5,6 +5,9 @@
 //! * `laravel`: `php artisan optimize:clear --no-interaction` (the compiled
 //!   files, config, route, view and event caches, and the application cache
 //!   store). Sessions kept in the cache store are cleared with it.
+//! * the other kinds each run the CMS's own console cache command (see
+//!   `SPECS`): `shopware`, `prestashop`, `pimcore`, `craft`, `typo3`,
+//!   `flarum`, `magento`, `grav`, `concrete`, `moodle`, `matomo`, `phpbb`.
 //!
 //! Joomla is deliberately not a kind (it has `joomla.clearCache`): its only native console command,
 //! `cache:clean`, cleans just the default cache group and cannot be told to
@@ -47,36 +50,111 @@ const CHECK_TIMEOUT: Duration = Duration::from_secs(60);
 const RUN_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 const MAX_OUTPUT: usize = 64 * 1024;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Kind {
-    Laravel,
+/// One kind of application: its request name, the file whose presence proves
+/// the project root is this CMS, and the fixed argv (run with `php`).
+#[derive(Debug, Eq, PartialEq)]
+struct Spec {
+    name: &'static str,
+    entry_point: &'static str,
+    argv: &'static [&'static str],
 }
 
+const SPECS: &[Spec] = &[
+    Spec {
+        name: "laravel",
+        entry_point: "./artisan",
+        argv: &["php", "artisan", "optimize:clear", "--no-interaction"],
+    },
+    Spec {
+        name: "shopware",
+        entry_point: "./bin/console",
+        argv: &["php", "bin/console", "cache:clear", "--no-interaction"],
+    },
+    Spec {
+        name: "prestashop",
+        entry_point: "./bin/console",
+        argv: &["php", "bin/console", "cache:clear", "--no-interaction"],
+    },
+    Spec {
+        name: "pimcore",
+        entry_point: "./bin/console",
+        argv: &[
+            "php",
+            "bin/console",
+            "pimcore:cache:clear",
+            "--no-interaction",
+        ],
+    },
+    Spec {
+        name: "craft",
+        entry_point: "./craft",
+        argv: &["php", "craft", "clear-caches/all", "--interactive=0"],
+    },
+    Spec {
+        name: "typo3",
+        entry_point: "./vendor/bin/typo3",
+        argv: &["php", "vendor/bin/typo3", "cache:flush"],
+    },
+    Spec {
+        name: "flarum",
+        entry_point: "./flarum",
+        argv: &["php", "flarum", "cache:clear"],
+    },
+    Spec {
+        name: "magento",
+        entry_point: "./bin/magento",
+        argv: &["php", "bin/magento", "cache:flush"],
+    },
+    Spec {
+        name: "grav",
+        entry_point: "./bin/grav",
+        argv: &["php", "bin/grav", "clear-cache"],
+    },
+    Spec {
+        name: "concrete",
+        entry_point: "./concrete/bin/concrete5",
+        argv: &["php", "concrete/bin/concrete5", "c5:clear-cache"],
+    },
+    Spec {
+        name: "moodle",
+        entry_point: "./admin/cli/purge_caches.php",
+        argv: &["php", "admin/cli/purge_caches.php"],
+    },
+    Spec {
+        name: "matomo",
+        entry_point: "./console",
+        argv: &["php", "console", "core:clear-caches"],
+    },
+    Spec {
+        name: "phpbb",
+        entry_point: "./bin/phpbbcli.php",
+        argv: &["php", "bin/phpbbcli.php", "cache:purge"],
+    },
+];
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Kind(&'static Spec);
+
+#[allow(non_upper_case_globals)]
 impl Kind {
+    /// The first kind, kept for the tests that name one.
+    pub const Laravel: Kind = Kind(&SPECS[0]);
+
     fn parse(value: &str) -> Option<Self> {
-        match value {
-            "laravel" => Some(Self::Laravel),
-            _ => None,
-        }
+        SPECS.iter().find(|spec| spec.name == value).map(Kind)
     }
 
     pub const fn name(self) -> &'static str {
-        match self {
-            Self::Laravel => "laravel",
-        }
+        self.0.name
     }
 
     /// The file whose presence proves the project root is this CMS.
     const fn entry_point(self) -> &'static str {
-        match self {
-            Self::Laravel => "./artisan",
-        }
+        self.0.entry_point
     }
 
     const fn argv(self) -> &'static [&'static str] {
-        match self {
-            Self::Laravel => &["php", "artisan", "optimize:clear", "--no-interaction"],
-        }
+        self.0.argv
     }
 }
 
@@ -457,7 +535,7 @@ esac
             )
         };
         // Joomla's only native command cleans one cache group, so it is not a kind.
-        for kind in ["wordpress", "joomla", "drupal"] {
+        for kind in ["wordpress", "joomla", "drupal", "nextcloud", "Laravel", ""] {
             assert_eq!(
                 Request::parse(&with(kind, ""), ID, None).unwrap_err(),
                 RequestError::InvalidKind
@@ -550,5 +628,63 @@ esac
             Err(Error::Replayed { .. })
         ));
         assert_eq!(log(dir.path()).lines().count(), 2, "retry must not re-run");
+    }
+
+    #[test]
+    fn every_kind_runs_its_own_fixed_argv_after_its_entry_point_check() {
+        for (name, tail) in [
+            ("shopware", "php bin/console cache:clear --no-interaction"),
+            ("prestashop", "php bin/console cache:clear --no-interaction"),
+            (
+                "pimcore",
+                "php bin/console pimcore:cache:clear --no-interaction",
+            ),
+            ("craft", "php craft clear-caches/all --interactive=0"),
+            ("typo3", "php vendor/bin/typo3 cache:flush"),
+            ("flarum", "php flarum cache:clear"),
+            ("magento", "php bin/magento cache:flush"),
+            ("grav", "php bin/grav clear-cache"),
+            ("concrete", "php concrete/bin/concrete5 c5:clear-cache"),
+            ("moodle", "php admin/cli/purge_caches.php"),
+            ("matomo", "php console core:clear-caches"),
+            ("phpbb", "php bin/phpbbcli.php cache:purge"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let docker = fake_docker(dir.path(), true, false);
+            let state = managed(dir.path());
+            let ctx = Context {
+                engine_state: &state,
+                docker_program: &docker,
+            };
+            let done = execute(
+                &ctx,
+                &request(name, ID, None),
+                &CancellationToken::default(),
+            )
+            .unwrap_or_else(|e| panic!("{name}: {e:?}"));
+            assert_eq!(done.kind, name);
+            let recorded = log(dir.path());
+            assert!(
+                recorded.contains(&format!("runtime-1 {tail}")),
+                "{name}: {recorded}"
+            );
+            assert!(
+                recorded.contains(&format!(
+                    "runtime-1 test -f {}",
+                    request(name, ID, None).kind.entry_point()
+                )),
+                "{name}: {recorded}"
+            );
+        }
+        // Every spec is parsed by its own name, and names are unique.
+        let mut names: Vec<_> = SPECS.iter().map(|spec| spec.name).collect();
+        names.sort_unstable();
+        names.dedup();
+        assert_eq!(names.len(), SPECS.len());
+        for spec in SPECS {
+            assert_eq!(Kind::parse(spec.name).unwrap().name(), spec.name);
+            assert!(spec.entry_point.starts_with("./") && !spec.entry_point.contains(".."));
+            assert_eq!(spec.argv[0], "php");
+        }
     }
 }
