@@ -136,10 +136,72 @@ fn passwd_home_dir() -> Option<PathBuf> {
     None
 }
 
-/// Resolves `COMPOSE_BASE_DIR` to an absolute path using `home_dir`.
-pub fn compose_base_dir() -> Result<PathBuf, Error> {
+/// Where `stack.deploy` records the stack directory it prepared, so a
+/// caller whose `$HOME` is another account's (a root cron agent with
+/// `HOME=/root` on a host the panel reaches as a normal user) still finds
+/// the same stack.
+pub const STACK_POINTER: &str = "/etc/operations-engine/stack-dir";
+
+/// The stack directory under the calling account's own home, ignoring the
+/// recorded pointer. `stack.deploy` prepares this one and records it.
+pub fn home_stack_dir() -> Result<PathBuf, Error> {
     compose_base_dir_inner(home_dir())
 }
+
+/// The recorded stack directory if there is one, else `home_stack_dir`.
+pub fn compose_base_dir() -> Result<PathBuf, Error> {
+    match recorded_stack_dir(Path::new(STACK_POINTER)) {
+        Some(dir) => Ok(dir),
+        None => home_stack_dir(),
+    }
+}
+
+/// The path in `pointer` when it is a root-owned regular file holding an
+/// absolute path that ends in `compose/wp-stack` without `..`. Anything
+/// else is "not recorded", never an error: the home-based path applies.
+#[cfg(unix)]
+fn recorded_stack_dir(pointer: &Path) -> Option<PathBuf> {
+    use std::os::unix::fs::MetadataExt;
+
+    let metadata = std::fs::symlink_metadata(pointer).ok()?;
+    if !metadata.is_file() || metadata.uid() != 0 || metadata.mode() & 0o022 != 0 {
+        return None;
+    }
+    let dir = PathBuf::from(std::fs::read_to_string(pointer).ok()?.trim());
+    let plain = dir
+        .components()
+        .all(|part| !matches!(part, std::path::Component::ParentDir));
+    (dir.is_absolute() && plain && dir.ends_with(COMPOSE_BASE_DIR_SUFFIX)).then_some(dir)
+}
+
+#[cfg(not(unix))]
+fn recorded_stack_dir(_pointer: &Path) -> Option<PathBuf> {
+    None
+}
+
+/// Records `dir` in `STACK_POINTER` when this process is root and the
+/// engine's `/etc` directory exists. Best effort: a failure leaves the
+/// home-based resolution in place.
+#[cfg(unix)]
+pub fn record_stack_dir(dir: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+
+    let pointer = Path::new(STACK_POINTER);
+    // SAFETY: `geteuid` takes no arguments and cannot fail.
+    if unsafe { libc::geteuid() } != 0 || recorded_stack_dir(pointer).as_deref() == Some(dir) {
+        return;
+    }
+    let temporary = pointer.with_extension("tmp");
+    let written = std::fs::write(&temporary, dir.as_os_str().as_encoded_bytes())
+        .and_then(|()| std::fs::set_permissions(&temporary, std::fs::Permissions::from_mode(0o644)))
+        .and_then(|()| std::fs::rename(&temporary, pointer));
+    if written.is_err() {
+        let _ = std::fs::remove_file(&temporary);
+    }
+}
+
+#[cfg(not(unix))]
+pub fn record_stack_dir(_dir: &Path) {}
 
 /// Core of `compose_base_dir`, taking the already-resolved home directory
 /// as an explicit parameter — same injection pattern as `home_dir_inner`,
@@ -448,6 +510,31 @@ mod tests {
             via_passwd_directly.is_some(),
             "this process's own uid should resolve to a home directory via getpwuid"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_recorded_stack_dir_needs_a_root_owned_pointer_with_a_plain_stack_path() {
+        let dir = tempfile::tempdir().expect("directory should be created");
+        let pointer = dir.path().join("stack-dir");
+        std::fs::write(&pointer, "/home/alice/compose/wp-stack\n").expect("pointer is written");
+        // Owned by the test user, not root: refused unless the tests run as root.
+        // SAFETY: `geteuid` cannot fail.
+        let as_root = unsafe { libc::geteuid() } == 0;
+        assert_eq!(
+            super::recorded_stack_dir(&pointer).is_some(),
+            as_root,
+            "only a root-owned pointer is trusted"
+        );
+        for refused in [
+            "relative/compose/wp-stack",
+            "/home/a/../compose/wp-stack",
+            "/srv/other",
+        ] {
+            std::fs::write(&pointer, refused).expect("pointer is written");
+            assert_eq!(super::recorded_stack_dir(&pointer), None, "{refused}");
+        }
+        assert_eq!(super::recorded_stack_dir(&dir.path().join("missing")), None);
     }
 
     #[test]

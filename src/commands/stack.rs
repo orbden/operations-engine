@@ -1082,7 +1082,7 @@ pub(crate) fn prepare_stack_root() -> Option<(crate::site::TrustedRoot, Option<(
         site::{SiteRelativePath, TrustedRoot},
     };
 
-    let stack_dir = compose::compose_base_dir().ok()?;
+    let stack_dir = compose::home_stack_dir().ok()?;
     let home = stack_dir.parent()?.parent()?;
     let home_root = TrustedRoot::parse(home).ok()?;
     let home_dir = ManagedRoot::open(&home_root).ok()?;
@@ -1095,6 +1095,7 @@ pub(crate) fn prepare_stack_root() -> Option<(crate::site::TrustedRoot, Option<(
             home_dir.chown(&relative, uid, gid).ok()?;
         }
     }
+    compose::record_stack_dir(&stack_dir);
     Some((TrustedRoot::parse(stack_dir).ok()?, owner))
 }
 

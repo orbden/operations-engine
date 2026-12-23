@@ -1898,6 +1898,14 @@ Completed checkpoint files are pruned with their transaction records.
 
 ## `stack.deploy` and existing site configs
 
+The stack directory is `~/compose/wp-stack` of the account that runs the
+engine. Every stack operation records the directory it prepared in
+`/etc/operations-engine/stack-dir` (root-owned, mode 0644, one absolute path
+ending in `compose/wp-stack`), and every later lookup uses that path before
+`$HOME`. A caller whose `$HOME` is another account's, such as a root cron
+agent on a host the panel reaches as a normal user, therefore finds the same
+stack. A missing, non-root-owned or malformed file means "not recorded".
+
 After the stack is up, and still under the stack lock, `stack.deploy` replaces
 the earlier static cache block (a year, `immutable`, for every static file) in
 each site's process `Caddyfile` with the current one. Only that exact text is
