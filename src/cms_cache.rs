@@ -108,7 +108,7 @@ const SPECS: &[Spec] = &[
     Spec {
         name: "grav",
         entry_point: "./bin/grav",
-        argv: &["php", "bin/grav", "clear-cache"],
+        argv: &["php", "bin/grav", "clearcache"],
     },
     Spec {
         name: "concrete",
@@ -643,7 +643,7 @@ esac
             ("typo3", "php vendor/bin/typo3 cache:flush"),
             ("flarum", "php flarum cache:clear"),
             ("magento", "php bin/magento cache:flush"),
-            ("grav", "php bin/grav clear-cache"),
+            ("grav", "php bin/grav clearcache"),
             ("concrete", "php concrete/bin/concrete5 c5:clear-cache"),
             ("moodle", "php admin/cli/purge_caches.php"),
             ("matomo", "php console core:clear-caches"),
