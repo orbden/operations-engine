@@ -1329,7 +1329,7 @@ projectRoot, uid, gid}` where `kind` is `laravel` or, with
 or `phpbb` (each runs the CMS's own console cache command, fixed per kind:
 `bin/console cache:clear`, `pimcore:cache:clear`, `craft clear-caches/all`,
 `typo3 cache:flush`, `flarum cache:clear`, `magento cache:flush`, `grav
-clear-cache`, `concrete5 c5:clear-cache`, `admin/cli/purge_caches.php`,
+clearcache`, `concrete5 c5:clear-cache`, `admin/cli/purge_caches.php`,
 `console core:clear-caches`, `phpbbcli.php cache:purge`); unknown fields and other
 kinds are rejected. After checking that the kind's console file exists in the project root
 (`invalid_input` otherwise) the engine runs a fixed argv as the site user
