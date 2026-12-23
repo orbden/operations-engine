@@ -54,6 +54,9 @@ struct Features {
     /// `matomo` and `phpbb` besides `laravel`. Without this field the engine
     /// rejects them.
     cms_clear_cache_kinds: bool,
+    /// `cms.maintenance` accepts the kind `magento` (flag file
+    /// `var/.maintenance.flag`). Without this field the engine rejects it.
+    cms_maintenance_magento: bool,
     /// `drupal.cacheRebuild` accepts `site` (`{host, directory}`) for one site
     /// of a multisite project. Without this field the engine rejects the key.
     drupal_cache_rebuild_site: bool,
@@ -388,6 +391,7 @@ pub fn run() -> Result<Response, ResponseBuildError> {
                 drupal_update_site: true,
                 drupal_update_project: true,
                 cms_clear_cache_kinds: true,
+                cms_maintenance_magento: true,
                 drupal_cache_rebuild_site: true,
                 drupal_cron_maintenance_site: true,
                 joomla_update_major: true,
