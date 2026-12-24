@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # wcp-agent: resource-alert
-# wcp-agent-version: 1.0.1
+# wcp-agent-version: 1.1.0
 # wcp-agent-description: CPU/RAM/Disk threshold monitor - writes alerts to /root/.wcp/resource-alerts.jsonl
 
 set -euo pipefail
@@ -14,7 +14,7 @@ PROC_MEMINFO="${PROC_MEMINFO:-/proc/meminfo}"
 export PROC_STAT PROC_MEMINFO
 
 python3 - << 'PYEOF'
-import os, re, sys, time
+import json, os, re, subprocess, sys, time
 
 WCP_DIR      = os.environ.get("WCP_DIR", "/root/.wcp")
 PROC_STAT    = os.environ["PROC_STAT"]
@@ -23,6 +23,10 @@ CONF_FILE    = os.path.join(WCP_DIR, "resource-alert.conf")
 LOG_FILE     = os.path.join(WCP_DIR, "resource-alerts.jsonl")
 STATE_FILE   = os.path.join(WCP_DIR, "resource-alert.state")
 NOTIFY_FILE  = os.path.join(WCP_DIR, "notify.conf")
+# Written by `ops-engine agent configure` (0600, KEY=VALUE): WEBHOOK_URL is a secret.
+AGENT_CONF   = os.path.join(WCP_DIR, "agents", "resource-alert.conf")
+MAX_SENDS_PER_HOUR = 6
+SERVER_SENT_METRICS = ("disk",)
 MAX_LINES    = 10000
 
 sys.path.insert(0, os.path.join(WCP_DIR, "agents"))
@@ -45,12 +49,47 @@ state = read_json(STATE_FILE, {}) or {}
 last_cpu = int(state.get("last_cpu", 0))
 last_ram = int(state.get("last_ram", 0))
 last_disk = int(state.get("last_disk", 0))
+sends = [int(t) for t in state.get("sends", []) if now - int(t) < 3600]
+
+
+def webhook_url():
+    """WEBHOOK_URL from agents/resource-alert.conf, or "" (not configured or not a plain http(s) URL)."""
+    try:
+        with open(AGENT_CONF) as f:
+            for line in f:
+                if line.startswith("WEBHOOK_URL="):
+                    url = line[len("WEBHOOK_URL="):].strip()
+                    return url if re.fullmatch(r'https?://[^\s"\\]+', url) else ""
+    except OSError:
+        pass
+    return ""
+
+
+def send_webhook(url, payload):
+    """POST the payload; the URL goes to curl on stdin so it is never in argv, a log or an error."""
+    try:
+        r = subprocess.run(
+            ["curl", "-sS", "-f", "-o", "/dev/null", "-m", "10",
+             "-X", "POST", "-H", "Content-Type: application/json", "-d", json.dumps(payload), "-K", "-"],
+            input='url = "%s"\n' % url, capture_output=True, text=True, timeout=30)
+        return "sent" if r.returncode == 0 else "failed"
+    except Exception:
+        return "failed"
 
 
 def emit(metric, value, threshold, mount=None):
     entry = {"metric": metric, "value": value, "threshold": threshold, "ts": now}
     if mount is not None:
         entry["mount"] = mount
+    url = webhook_url() if metric in SERVER_SENT_METRICS else ""
+    if url:
+        if len(sends) >= MAX_SENDS_PER_HOUR:
+            result = "suppressed"
+        else:
+            result = send_webhook(url, {"event": "resource_alert", "event_type": "resource:" + metric,
+                                        "source": "server", **entry})
+            sends.append(now)
+        entry["delivery"] = {"webhook": result}
     log_entry(entry)
 
     summary = f"Resource alert: {metric} at {value}% (threshold {threshold}%)"
@@ -130,5 +169,5 @@ if worst_disk >= disk_pct and now - last_disk >= cooldown_sec:
 
 # ── Persist updated state ────────────────────────────────────────────────────
 
-write_json(STATE_FILE, {"last_cpu": last_cpu, "last_ram": last_ram, "last_disk": last_disk})
+write_json(STATE_FILE, {"last_cpu": last_cpu, "last_ram": last_ram, "last_disk": last_disk, "sends": sends})
 PYEOF
