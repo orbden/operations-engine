@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # wcp-agent: backup-agent
-# wcp-agent-version: 1.3.0
+# wcp-agent-version: 1.4.0
 # wcp-agent-description: DB + file backups to S3/B2/R2 with Slack/Discord/webhook notifications
 
 set -euo pipefail
@@ -19,10 +19,13 @@ BACKUP_DIR = os.path.join(WCP_DIR, "backups")
 LOG_FILE   = os.path.join(WCP_DIR, "logs", "backup-agent.log")
 CONF_FILE  = os.path.join(WCP_DIR, "backup.conf")
 NOTIFY_FILE = os.path.join(WCP_DIR, "notify.conf")
+# Written by `ops-engine agent configure` (0600, KEY=VALUE, holds the channel addresses).
+# Until it exists the channels still come from the shared notify.conf.
+AGENT_CONF = os.path.join(WCP_DIR, "agents", "backup-agent.conf")
 RCLONE_CONF = os.path.join(WCP_DIR, "rclone.conf")
 
 sys.path.insert(0, os.path.join(WCP_DIR, "agents"))
-from wcp_agent_lib import make_logger, notify as _notify, run_cmd as _run_cmd, shell_quote, database_dump_command, sql_digest, compose_service_container
+from wcp_agent_lib import make_logger, notify as _notify, notify_channels as _notify_channels, read_agent_conf, channels_from_conf, run_cmd as _run_cmd, shell_quote, database_dump_command, sql_digest, compose_service_container
 
 os.makedirs(BACKUP_DIR, exist_ok=True)
 parser = argparse.ArgumentParser()
@@ -314,8 +317,7 @@ summary_text = f"Backup: {succeeded}/{total} succeeded"
 if failed > 0:
     summary_text += f", {failed} failed"
 
-_notify(
-    NOTIFY_FILE,
+_notify_args = dict(
     is_failure=failed > 0,
     is_success=succeeded > 0,
     summary_text=summary_text,
@@ -327,6 +329,12 @@ _notify(
     },
     username="WCP Backups",
 )
+
+_agent_conf = read_agent_conf(AGENT_CONF)
+if _agent_conf is None:
+    _notify(NOTIFY_FILE, **_notify_args)
+else:
+    _notify_channels(channels_from_conf(_agent_conf), **_notify_args)
 
 print(f"Backup done: {succeeded} succeeded, {failed} failed")
 sys.exit(1 if failed > 0 else 0)

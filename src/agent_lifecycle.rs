@@ -196,7 +196,7 @@ pub static AGENTS: [Agent; 7] = [
     },
     Agent {
         name: "backup-agent",
-        version: "1.3.0",
+        version: "1.4.0",
         default_schedule: None,
         configurable_schedule: false,
         script: include_str!("../resources/agents/backup-agent.sh"),
@@ -602,7 +602,7 @@ mod tests {
         ),
         (
             "backup-agent",
-            "e672c1c28674e9b844a4d28e17b8706cd4bef7aad43e067f8652a8f09c0446e5",
+            "704a9a3d687944fa2c55d7ccf1c0fe088cd6bf9df7dca95d578896900c4ac250",
         ),
         (
             "bruteforce-guard",
