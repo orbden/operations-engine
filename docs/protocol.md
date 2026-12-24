@@ -874,6 +874,25 @@ artifacts complete does it invoke the fixed `wp core update` argv as the site
 UID/GID. The operation is idempotent and transaction/audit recorded; no shell
 command or free-form WP-CLI argument is accepted.
 
+Before `bundled` is journaled the bundle gets a `manifest.json` (project root,
+request id, SHA-256 of both files); `operation.incomplete` offers a restore
+only for an interrupted update whose bundle has one.
+
+## `wordpress.restoreUpdate`
+
+`wordpress restore-update` accepts a root-owned typed request with the runtime
+container, WordPress root, site UID/GID and the `recoveryId` (the request id of
+an earlier update). Under the same per-site lock as the updates it checks the
+bundle's manifest (same root, SHA-256 of the archive and the dump), empties the
+root, extracts the archive, then `wp db reset --yes` and `wp db import -` as
+the site UID/GID. The site returns whole to the state of the bundle: anything
+changed since (uploads, posts, orders) is lost. A bundle that does not match is
+refused before anything is touched (`INVALID_INPUT`); a missing one is
+`NOT_FOUND`; a failure half way is `SUBPROCESS_FAILED` and the bundle is kept.
+The record of the interrupted update is closed once the site is back, so it
+stops being listed by `operation.incomplete`. Answer: `{"outcome":"restored",
+"recoveryId":...}`.
+
 ## `wordpress.updatePlugins`
 
 `wordpress update-plugins` reuses the recovery-first, per-site transaction

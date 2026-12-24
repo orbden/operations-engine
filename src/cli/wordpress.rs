@@ -79,6 +79,16 @@ pub enum WordpressCommand {
         #[arg(long = "idempotency-key")]
         idempotency_key: Option<String>,
     },
+    /// Put a site back from the recovery bundle of an earlier update
+    /// (`recoveryId` in the request file): files and database, whole.
+    RestoreUpdate {
+        #[arg(long = "request-file")]
+        request_file: PathBuf,
+        #[arg(long = "request-id")]
+        request_id: String,
+        #[arg(long = "idempotency-key")]
+        idempotency_key: Option<String>,
+    },
     /// Snapshot and update selected WordPress plugins (or all plugins).
     UpdatePlugins {
         #[arg(long = "request-file")]
@@ -192,6 +202,7 @@ impl WordpressCommand {
             Self::MigrateDiscard { .. } => "wordpress.migrateDiscard",
             Self::MigrateImport { .. } => "wordpress.migrateImport",
             Self::UpdateCore { .. } => "wordpress.updateCore",
+            Self::RestoreUpdate { .. } => "wordpress.restoreUpdate",
             Self::UpdatePlugins { .. } => "wordpress.updatePlugins",
             Self::UpdateThemes { .. } => "wordpress.updateThemes",
             Self::RotateCredentials { .. } => "wordpress.rotateCredentials",

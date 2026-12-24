@@ -21,6 +21,23 @@ use std::{
 pub const OPERATION: &str = "wordpress.updateCore";
 pub const PLUGINS_OPERATION: &str = "wordpress.updatePlugins";
 pub const THEMES_OPERATION: &str = "wordpress.updateThemes";
+pub const RESTORE_OPERATION: &str = "wordpress.restoreUpdate";
+const BUNDLES_DIR: &str = "wordpress-updates";
+
+/// What a recovery bundle says about itself, written before the bundle counts
+/// as complete (`bundled`). `projectRoot` is what the incomplete list offers
+/// as the restore target.
+#[derive(serde::Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Manifest {
+    version: u32,
+    operation: String,
+    request_id: String,
+    project_root: String,
+    created_at_unix_secs: u64,
+    files_sha256: String,
+    database_sha256: String,
+}
 
 mod steps {
     //! The journal of how far one update got (see `update_steps`): step names
@@ -84,7 +101,18 @@ struct ThemesPlan {
     themes: Vec<String>,
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct RestorePlan {
+    container: String,
+    root: String,
+    uid: u32,
+    gid: u32,
+    recovery_id: String,
+}
+
 enum Update {
+    Restore(RequestId),
     Core(Option<String>),
     Plugins(Vec<String>),
     Themes(Vec<String>),
@@ -219,6 +247,38 @@ impl Request {
                 .map_err(|_| RequestError)?,
         })
     }
+
+    /// The request to put the site back from the recovery bundle of update
+    /// `recoveryId`.
+    pub fn parse_restore(
+        json: &str,
+        request_id: &str,
+        key: Option<&str>,
+    ) -> Result<Self, RequestError> {
+        let plan: RestorePlan = serde_json::from_str(json).map_err(|_| RequestError)?;
+        let root = PathBuf::from(plan.root);
+        if !root.is_absolute()
+            || root.as_os_str().len() > 4096
+            || root
+                .components()
+                .any(|part| matches!(part, std::path::Component::ParentDir))
+        {
+            return Err(RequestError);
+        }
+        Ok(Self {
+            container: ContainerName::parse(&plan.container)
+                .map_err(|_: RestoreRequestError| RequestError)?,
+            root,
+            uid: plan.uid,
+            gid: plan.gid,
+            update: Update::Restore(RequestId::parse(&plan.recovery_id).map_err(|_| RequestError)?),
+            request_id: RequestId::parse(request_id).map_err(|_| RequestError)?,
+            idempotency_key: key
+                .map(IdempotencyKey::parse)
+                .transpose()
+                .map_err(|_| RequestError)?,
+        })
+    }
     pub fn root(&self) -> &std::path::Path {
         &self.root
     }
@@ -229,6 +289,15 @@ impl Request {
 pub struct UpdateResult {
     pub recovery_id: String,
     pub output: String,
+    pub completed_at_unix_secs: u64,
+}
+
+/// The answer of `wordpress.restoreUpdate`.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RestoreResult {
+    pub outcome: String,
+    pub recovery_id: String,
     pub completed_at_unix_secs: u64,
 }
 
@@ -248,8 +317,19 @@ pub enum Error {
     Rejected(ErrorCode),
     InvalidOutput,
     ResourceBusy,
-    PostCommit { result: UpdateResult },
-    Replayed { code: ErrorCode, message: String },
+    PostCommit {
+        result: UpdateResult,
+    },
+    /// `restoreUpdate`: no bundle (or no manifest) for that update.
+    BundleMissing,
+    /// `restoreUpdate`: the bundle does not match its manifest or the request.
+    BundleCorrupt,
+    /// `restoreUpdate` failed half way; the bundle is kept.
+    RecoveryRequired(&'static str),
+    Replayed {
+        code: ErrorCode,
+        message: String,
+    },
 }
 impl Error {
     pub fn protocol(&self) -> (ErrorCode, String) {
@@ -275,6 +355,22 @@ impl Error {
                 ErrorCode::Internal,
                 "WordPress update output was invalid".into(),
             ),
+            Self::BundleMissing => (
+                ErrorCode::NotFound,
+                "no recovery bundle exists for this update (it may have expired)".into(),
+            ),
+            Self::BundleCorrupt => (
+                ErrorCode::InvalidInput,
+                "the recovery bundle does not match its manifest or this site; nothing was changed"
+                    .into(),
+            ),
+            Self::RecoveryRequired(why) => (
+                ErrorCode::SubprocessFailed,
+                format!(
+                    "recovery required: {why}. The recovery bundle is kept; run restoreUpdate \
+                     again with the recovery id of this update"
+                ),
+            ),
             Self::Replayed { code, message } => (*code, message.clone()),
             _ => (
                 ErrorCode::Internal,
@@ -293,6 +389,8 @@ pub fn execute(
         Update::Core(_) => OPERATION,
         Update::Plugins(_) => PLUGINS_OPERATION,
         Update::Themes(_) => THEMES_OPERATION,
+        // A restore goes through `restore`.
+        Update::Restore(_) => return Err(Error::BundleCorrupt),
     };
     let hash = resource_lock::canonical_hash(&req.root);
     let scope_path = SiteRelativePath::parse(format!("wordpress-update/{hash}")).unwrap();
@@ -381,6 +479,8 @@ pub fn execute(
         cancel,
     )
     .map_err(|e| fail(&scope, &state_path, &audit_path, state.clone(), e))?;
+    write_manifest(ctx, req, operation, &files_path, &db_path)
+        .map_err(|e| fail(&scope, &state_path, &audit_path, state.clone(), e))?;
     record(ctx, req.request_id, Step::Bundled);
     let update = match &req.update {
         Update::Core(version) => {
@@ -408,6 +508,7 @@ pub fn execute(
             }
             args
         }
+        Update::Restore(_) => unreachable!("rejected above"),
     };
     let output = process::run(
         &ProcessRequest::new(ctx.docker_program).args(wp_args(req, update)),
@@ -469,6 +570,232 @@ pub fn execute(
     record(ctx, req.request_id, Step::Finished);
     drop(lock);
     Ok(result)
+}
+
+fn sha256_of(root: &ManagedRoot, path: &SiteRelativePath) -> Result<String, Error> {
+    let file = root.open_regular_read(path).map_err(Error::Io)?;
+    crate::util::sha256_reader(file)
+        .map(|(_, sum)| sum)
+        .map_err(Error::Io)
+}
+
+/// Written when both parts of the bundle are complete and before `bundled`
+/// is journaled: a bundle without a manifest is never offered for a restore.
+fn write_manifest(
+    ctx: &Context<'_>,
+    req: &Request,
+    operation: &str,
+    files: &SiteRelativePath,
+    database: &SiteRelativePath,
+) -> Result<(), Error> {
+    let manifest = Manifest {
+        version: 1,
+        operation: operation.to_owned(),
+        request_id: req.request_id.to_string(),
+        project_root: req.root.display().to_string(),
+        created_at_unix_secs: crate::clock::unix_now_secs(),
+        files_sha256: sha256_of(ctx.backup_root, files)?,
+        database_sha256: sha256_of(ctx.backup_root, database)?,
+    };
+    let path =
+        SiteRelativePath::parse(format!("{BUNDLES_DIR}/{}/manifest.json", req.request_id)).unwrap();
+    ctx.backup_root
+        .write_atomic(
+            &path,
+            &serde_json::to_vec(&manifest).map_err(|e| Error::Io(e.into()))?,
+        )
+        .map_err(Error::Io)
+}
+
+/// `wordpress.restoreUpdate`: puts the site back from the recovery bundle of
+/// an earlier update, files and database whole. Everything changed since that
+/// update (uploads, orders, posts) is lost. Under the same per-site lock as the
+/// update, so a running update is never mistaken for a dead one; the dead
+/// update's record is closed once the site is back.
+pub fn restore(
+    ctx: &Context<'_>,
+    req: &Request,
+    cancel: &CancellationToken,
+) -> Result<RestoreResult, Error> {
+    let Update::Restore(id) = req.update else {
+        return Err(Error::BundleCorrupt);
+    };
+    let hash = resource_lock::canonical_hash(&req.root);
+    let scope_path = SiteRelativePath::parse(format!("wordpress-update/{hash}")).unwrap();
+    ctx.engine_state
+        .create_dir_all(&scope_path)
+        .map_err(Error::Io)?;
+    let scope = ctx
+        .engine_state
+        .open_managed_dir(&scope_path)
+        .map_err(Error::Io)?;
+    for child in ["locks", "transactions", "audit"] {
+        scope
+            .create_dir_all(&SiteRelativePath::parse(child).unwrap())
+            .map_err(Error::Io)?;
+    }
+    let _resource_lock = resource_lock::acquire(ctx.engine_state, &req.root, req.request_id)
+        .map_err(|_| Error::ResourceBusy)?;
+    let admitted = match preflight::run(
+        &scope,
+        req.request_id,
+        req.idempotency_key.as_ref(),
+        RESTORE_OPERATION,
+    )
+    .map_err(Error::Preflight)?
+    {
+        preflight::Outcome::Replay(replayed) => {
+            return replay(&scope, replayed, RESTORE_OPERATION).and_then(|result| {
+                serde_json::from_str(&result.output).map_err(|e| Error::Io(e.into()))
+            });
+        }
+        preflight::Outcome::Proceed(value) => value,
+    };
+    let preflight::Admitted { lock, mut state } = admitted;
+    let state_path =
+        SiteRelativePath::parse(format!("transactions/{}.json", req.request_id)).unwrap();
+    let audit_path = SiteRelativePath::parse("audit/events.jsonl").unwrap();
+    if let Err(error) = restore_bundle(ctx, req, id, cancel) {
+        return Err(fail(&scope, &state_path, &audit_path, state, error));
+    }
+    // The update that died is over: its record stops showing as interrupted.
+    let dead = SiteRelativePath::parse(format!("transactions/{id}.json")).unwrap();
+    if id != req.request_id
+        && let Ok(mut record) = state::load(&scope, &dead)
+        && record.status == TransactionStatus::InProgress
+    {
+        let _ = record.mark_failed(
+            ErrorCode::Internal,
+            "the update was interrupted and the site was restored from its recovery bundle",
+        );
+        let _ = state::save(&scope, &dead, &record);
+        let _ = audit::append(
+            &scope,
+            &audit_path,
+            &AuditRecord::result(id, false, Some(ErrorCode::Internal)),
+        );
+    }
+    let result = RestoreResult {
+        outcome: "restored".into(),
+        recovery_id: id.to_string(),
+        completed_at_unix_secs: crate::clock::unix_now_secs(),
+    };
+    state
+        .mark_committed(serde_json::to_value(&result).unwrap())
+        .unwrap();
+    if state::save(&scope, &state_path, &state).is_err() {
+        drop(lock);
+        return Err(Error::PostCommit {
+            result: UpdateResult {
+                recovery_id: id.to_string(),
+                output: serde_json::to_string(&result).unwrap_or_default(),
+                completed_at_unix_secs: result.completed_at_unix_secs,
+            },
+        });
+    }
+    let _ = audit::append(
+        &scope,
+        &audit_path,
+        &AuditRecord::result(req.request_id, true, None),
+    );
+    drop(lock);
+    Ok(result)
+}
+
+fn restore_bundle(
+    ctx: &Context<'_>,
+    req: &Request,
+    id: RequestId,
+    cancel: &CancellationToken,
+) -> Result<(), Error> {
+    let rel = |name: &str| SiteRelativePath::parse(format!("{BUNDLES_DIR}/{id}/{name}")).unwrap();
+    let manifest: Manifest = serde_json::from_str(
+        &ctx.backup_root
+            .read_to_string(&rel("manifest.json"))
+            .map_err(|_| Error::BundleMissing)?,
+    )
+    .map_err(|_| Error::BundleCorrupt)?;
+    if std::path::Path::new(&manifest.project_root) != req.root || manifest.version != 1 {
+        return Err(Error::BundleCorrupt);
+    }
+    for (name, expected) in [
+        ("files.tar.gz", &manifest.files_sha256),
+        ("database.sql", &manifest.database_sha256),
+    ] {
+        if &sha256_of(ctx.backup_root, &rel(name))? != expected {
+            return Err(Error::BundleCorrupt);
+        }
+    }
+    let limits = ProcessLimits {
+        timeout: Duration::from_secs(1800),
+        max_stdout_bytes: 0,
+        max_stderr_bytes: 64 * 1024,
+    };
+    let ok = |output: &process::ProcessOutput| {
+        matches!(
+            output.termination,
+            ProcessTermination::Exited { success: true, .. }
+        )
+    };
+    record(ctx, id, Step::RollbackStarted);
+    // Files: empty the root (links are removed, never followed), then extract.
+    for entry in std::fs::read_dir(&req.root).map_err(Error::Io)? {
+        let entry = entry.map_err(Error::Io)?;
+        let path = entry.path();
+        if entry.file_type().map_err(Error::Io)?.is_dir() {
+            std::fs::remove_dir_all(&path).map_err(Error::Io)?;
+        } else {
+            std::fs::remove_file(&path).map_err(Error::Io)?;
+        }
+    }
+    let archive = ctx
+        .backup_root
+        .open_regular_read(&rel("files.tar.gz"))
+        .map_err(Error::Io)?;
+    let extracted = process::run_with_stdin_handle(
+        &ProcessRequest::new(ctx.tar_program).args([
+            "-C".to_owned(),
+            req.root.display().to_string(),
+            "-xzpf".into(),
+            "-".into(),
+            "--numeric-owner".into(),
+        ]),
+        archive,
+        &limits,
+        cancel,
+    )
+    .map_err(Error::Run)?;
+    if !ok(&extracted) {
+        return Err(Error::RecoveryRequired("the files could not be extracted"));
+    }
+    record(ctx, id, Step::FilesRestored);
+    // Database: reset, then import the dump.
+    let reset = process::run(
+        &ProcessRequest::new(ctx.docker_program).args(wp_args(req, ["db", "reset", "--yes"])),
+        &limits,
+        cancel,
+    )
+    .map_err(Error::Run)?;
+    if !ok(&reset) {
+        return Err(Error::RecoveryRequired("the database could not be reset"));
+    }
+    let dump = ctx
+        .backup_root
+        .open_regular_read(&rel("database.sql"))
+        .map_err(Error::Io)?;
+    let imported = process::run_with_stdin_handle(
+        &ProcessRequest::new(ctx.docker_program).args(wp_args(req, ["db", "import", "-"])),
+        dump,
+        &limits,
+        cancel,
+    )
+    .map_err(Error::Run)?;
+    if !ok(&imported) {
+        return Err(Error::RecoveryRequired("the database import failed"));
+    }
+    record(ctx, id, Step::DatabaseRestored);
+    record(ctx, id, Step::RolledBack);
+    Ok(())
 }
 
 fn wp_args<I, S>(req: &Request, tail: I) -> Vec<String>
@@ -618,5 +945,134 @@ mod tests {
             "an update must not proceed while another operation holds this root's resource \
              lock: {outcome:?}"
         );
+    }
+
+    fn fixture() -> (tempfile::TempDir, ManagedRoot, ManagedRoot, PathBuf) {
+        let directory = tempfile::tempdir().unwrap();
+        let site = directory.path().join("content/example.com");
+        std::fs::create_dir_all(&site).unwrap();
+        std::fs::create_dir_all(directory.path().join("state")).unwrap();
+        std::fs::create_dir_all(directory.path().join("backup")).unwrap();
+        let state = ManagedRoot::open(&TrustedRoot::parse(directory.path().join("state")).unwrap())
+            .unwrap();
+        let backup =
+            ManagedRoot::open(&TrustedRoot::parse(directory.path().join("backup")).unwrap())
+                .unwrap();
+        (directory, state, backup, site)
+    }
+
+    fn program(candidates: &[&'static str]) -> &'static str {
+        candidates
+            .iter()
+            .copied()
+            .find(|path| std::path::Path::new(path).exists())
+            .expect("a system program")
+    }
+
+    fn tar() -> &'static str {
+        program(&["/usr/bin/tar", "/bin/tar"])
+    }
+
+    const UPDATE_ID: &str = "123e4567-e89b-12d3-a456-426614174000";
+    const RESTORE_ID: &str = "223e4567-e89b-12d3-a456-426614174000";
+
+    fn requests(site: &std::path::Path) -> (Request, Request) {
+        let update = format!(
+            r#"{{"container":"runtime-1","root":"{}","uid":1000,"gid":1000,"version":"6.8.2"}}"#,
+            site.display()
+        );
+        let restore = format!(
+            r#"{{"container":"runtime-1","root":"{}","uid":1000,"gid":1000,"recoveryId":"{UPDATE_ID}"}}"#,
+            site.display()
+        );
+        (
+            Request::parse(&update, UPDATE_ID, None).unwrap(),
+            Request::parse_restore(&restore, RESTORE_ID, None).unwrap(),
+        )
+    }
+
+    #[test]
+    fn a_restore_request_needs_a_canonical_recovery_id() {
+        let ok = r#"{"container":"runtime-1","root":"/var/www/s","uid":1,"gid":1,"recoveryId":"123e4567-e89b-12d3-a456-426614174000"}"#;
+        assert!(Request::parse_restore(ok, RESTORE_ID, None).is_ok());
+        for bad in ["../x", "", "not-a-uuid"] {
+            let json = ok.replace("123e4567-e89b-12d3-a456-426614174000", bad);
+            assert!(
+                Request::parse_restore(&json, RESTORE_ID, None).is_err(),
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_restore_puts_the_files_back_and_closes_nothing_else() {
+        let (_directory, state, backup, site) = fixture();
+        std::fs::write(site.join("a.txt"), "before").unwrap();
+        let (update, restore_request) = requests(&site);
+        let ctx = Context {
+            engine_state: &state,
+            backup_root: &backup,
+            docker_program: program(&["/usr/bin/true", "/bin/true"]),
+            tar_program: tar(),
+        };
+        let cancel = CancellationToken::default();
+        execute(&ctx, &update, &cancel).expect("the update runs with a stand-in docker");
+        // Changed after the update: the restore undoes it.
+        std::fs::write(site.join("a.txt"), "after").unwrap();
+        std::fs::write(site.join("b.txt"), "new").unwrap();
+        let done = restore(&ctx, &restore_request, &cancel).expect("restore");
+        assert_eq!(done.outcome, "restored");
+        assert_eq!(
+            std::fs::read_to_string(site.join("a.txt")).unwrap(),
+            "before"
+        );
+        assert!(!site.join("b.txt").exists());
+        let journal = backup
+            .read_to_string(
+                &SiteRelativePath::parse(format!("wordpress-updates/{UPDATE_ID}/steps.json"))
+                    .unwrap(),
+            )
+            .unwrap();
+        assert!(journal.contains("rolledBack"), "{journal}");
+    }
+
+    #[test]
+    fn a_restore_refuses_a_bundle_that_changed_and_touches_nothing() {
+        let (directory, state, backup, site) = fixture();
+        std::fs::write(site.join("a.txt"), "before").unwrap();
+        let (update, restore_request) = requests(&site);
+        let ctx = Context {
+            engine_state: &state,
+            backup_root: &backup,
+            docker_program: program(&["/usr/bin/true", "/bin/true"]),
+            tar_program: tar(),
+        };
+        let cancel = CancellationToken::default();
+        execute(&ctx, &update, &cancel).unwrap();
+        std::fs::write(site.join("a.txt"), "after").unwrap();
+        let dump = directory
+            .path()
+            .join(format!("backup/wordpress-updates/{UPDATE_ID}/database.sql"));
+        std::fs::write(dump, "tampered").unwrap();
+        let refused = restore(&ctx, &restore_request, &cancel);
+        assert!(matches!(refused, Err(Error::BundleCorrupt)), "{refused:?}");
+        assert_eq!(
+            std::fs::read_to_string(site.join("a.txt")).unwrap(),
+            "after"
+        );
+    }
+
+    #[test]
+    fn a_restore_without_a_bundle_is_not_found() {
+        let (_directory, state, backup, site) = fixture();
+        let (_, restore_request) = requests(&site);
+        let ctx = Context {
+            engine_state: &state,
+            backup_root: &backup,
+            docker_program: program(&["/usr/bin/true", "/bin/true"]),
+            tar_program: tar(),
+        };
+        let refused = restore(&ctx, &restore_request, &CancellationToken::default());
+        assert!(matches!(refused, Err(Error::BundleMissing)), "{refused:?}");
     }
 }

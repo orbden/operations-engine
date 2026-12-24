@@ -21,6 +21,7 @@ fn wp_cli_operation(command: &WordpressCommand) -> Option<&'static str> {
         WordpressCommand::MigrateExport { .. } => EXPORT_OPERATION,
         WordpressCommand::MigrateImport { .. } => wordpress_migrate_import::OPERATION,
         WordpressCommand::UpdateCore { .. } => wordpress_update::OPERATION,
+        WordpressCommand::RestoreUpdate { .. } => wordpress_update::RESTORE_OPERATION,
         WordpressCommand::UpdatePlugins { .. } => wordpress_update::PLUGINS_OPERATION,
         WordpressCommand::UpdateThemes { .. } => wordpress_update::THEMES_OPERATION,
         WordpressCommand::RotateCredentials { .. } => wordpress_rotate_credentials::OPERATION,
@@ -93,6 +94,11 @@ pub fn run(command: WordpressCommand) -> Result<Response, ResponseBuildError> {
             request_id,
             idempotency_key,
         } => update_core(&request_file, &request_id, idempotency_key.as_deref()),
+        WordpressCommand::RestoreUpdate {
+            request_file,
+            request_id,
+            idempotency_key,
+        } => restore_update(&request_file, &request_id, idempotency_key.as_deref()),
         WordpressCommand::UpdatePlugins {
             request_file,
             request_id,
@@ -250,7 +256,7 @@ fn update_themes(
     request_id: &str,
     key: Option<&str>,
 ) -> Result<Response, ResponseBuildError> {
-    update(path, request_id, key, false, true)
+    update(path, request_id, key, Kind::Themes)
 }
 
 fn update_plugins(
@@ -258,7 +264,15 @@ fn update_plugins(
     request_id: &str,
     key: Option<&str>,
 ) -> Result<Response, ResponseBuildError> {
-    update(path, request_id, key, true, false)
+    update(path, request_id, key, Kind::Plugins)
+}
+
+fn restore_update(
+    path: &std::path::Path,
+    request_id: &str,
+    key: Option<&str>,
+) -> Result<Response, ResponseBuildError> {
+    update(path, request_id, key, Kind::Restore)
 }
 
 fn update_core(
@@ -266,22 +280,28 @@ fn update_core(
     request_id: &str,
     key: Option<&str>,
 ) -> Result<Response, ResponseBuildError> {
-    update(path, request_id, key, false, false)
+    update(path, request_id, key, Kind::Core)
+}
+
+#[derive(Clone, Copy)]
+enum Kind {
+    Core,
+    Plugins,
+    Themes,
+    Restore,
 }
 
 fn update(
     path: &std::path::Path,
     request_id: &str,
     key: Option<&str>,
-    plugins: bool,
-    themes: bool,
+    kind: Kind,
 ) -> Result<Response, ResponseBuildError> {
-    let operation = if plugins {
-        wordpress_update::PLUGINS_OPERATION
-    } else if themes {
-        wordpress_update::THEMES_OPERATION
-    } else {
-        wordpress_update::OPERATION
+    let operation = match kind {
+        Kind::Core => wordpress_update::OPERATION,
+        Kind::Plugins => wordpress_update::PLUGINS_OPERATION,
+        Kind::Themes => wordpress_update::THEMES_OPERATION,
+        Kind::Restore => wordpress_update::RESTORE_OPERATION,
     };
     #[cfg(unix)]
     {
@@ -308,12 +328,11 @@ fn update(
                 ));
             }
         };
-        let parsed = if plugins {
-            wordpress_update::Request::parse_plugins(&json, request_id, key)
-        } else if themes {
-            wordpress_update::Request::parse_themes(&json, request_id, key)
-        } else {
-            wordpress_update::Request::parse(&json, request_id, key)
+        let parsed = match kind {
+            Kind::Plugins => wordpress_update::Request::parse_plugins(&json, request_id, key),
+            Kind::Themes => wordpress_update::Request::parse_themes(&json, request_id, key),
+            Kind::Restore => wordpress_update::Request::parse_restore(&json, request_id, key),
+            Kind::Core => wordpress_update::Request::parse(&json, request_id, key),
         };
         let request = match parsed {
             Ok(v) => v,
@@ -371,11 +390,26 @@ fn update(
             docker_program: "docker",
             tar_program: "tar",
         };
-        match wordpress_update::execute(
-            &context,
-            &request,
-            &crate::process::CancellationToken::default(),
-        ) {
+        let cancel = crate::process::CancellationToken::default();
+        if matches!(kind, Kind::Restore) {
+            return match wordpress_update::restore(&context, &request, &cancel) {
+                Ok(v) => Response::success(operation, v),
+                Err(wordpress_update::Error::PostCommit { result }) => Response::success(
+                    operation,
+                    serde_json::from_str::<wordpress_update::RestoreResult>(&result.output)
+                        .unwrap_or(wordpress_update::RestoreResult {
+                            outcome: "restored".into(),
+                            recovery_id: result.recovery_id,
+                            completed_at_unix_secs: result.completed_at_unix_secs,
+                        }),
+                ),
+                Err(e) => {
+                    let (code, message) = e.protocol();
+                    Ok(Response::failure(operation, code, &message))
+                }
+            };
+        }
+        match wordpress_update::execute(&context, &request, &cancel) {
             Ok(v) | Err(wordpress_update::Error::PostCommit { result: v }) => {
                 Response::success(operation, v)
             }
@@ -387,7 +421,7 @@ fn update(
     }
     #[cfg(not(unix))]
     {
-        let _ = (path, request_id, key, plugins, themes);
+        let _ = (path, request_id, key, kind);
         Ok(Response::failure(
             operation,
             ErrorCode::UnsupportedPlatform,

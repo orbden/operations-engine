@@ -534,8 +534,11 @@ fn restore_target(
     request_id: RequestId,
 ) -> Option<RestoreTarget> {
     // Nextcloud keeps bundles too, but is not offered here.
-    let dir = crate::update_steps::journal_dir(operation)
-        .filter(|_| operation.starts_with("drupal.") || operation.starts_with("joomla."))?;
+    let dir = crate::update_steps::journal_dir(operation).filter(|_| {
+        operation.starts_with("drupal.")
+            || operation.starts_with("joomla.")
+            || operation.starts_with("wordpress.")
+    })?;
     if !update_progress(backup_root, operation, request_id)?.bundle_complete {
         return None;
     }
@@ -563,6 +566,15 @@ const DRUPAL_UPDATES: [&str; 3] = [
 
 /// Joomla updates: same as the Drupal ones.
 const JOOMLA_UPDATES: [&str; 2] = ["joomla.updateCore", "joomla.restoreUpdate"];
+
+/// WordPress updates: restored on demand only (`wordpress.restoreUpdate`);
+/// no later request rolls an interrupted one back.
+const WORDPRESS_UPDATES: [&str; 4] = [
+    "wordpress.updateCore",
+    "wordpress.updatePlugins",
+    "wordpress.updateThemes",
+    "wordpress.restoreUpdate",
+];
 
 /// Nextcloud updates: same as the Joomla ones.
 const NEXTCLOUD_UPDATES: [&str; 2] = ["nextcloud.updateCore", "nextcloud.restoreUpdate"];
@@ -661,6 +673,13 @@ pub fn incomplete(
                                 Some("drupal.restoreUpdate")
                             } else if JOOMLA_UPDATES.contains(&record.operation.as_str()) {
                                 Some("joomla.restoreUpdate")
+                            } else if WORDPRESS_UPDATES.contains(&record.operation.as_str())
+                                && backup_root.is_some_and(|backups| {
+                                    restore_target(backups, &record.operation, record.request_id)
+                                        .is_some()
+                                })
+                            {
+                                Some("wordpress.restoreUpdate")
                             } else if NEXTCLOUD_UPDATES.contains(&record.operation.as_str()) {
                                 Some("nextcloud.restoreUpdate")
                             } else if crate::stack_deploy::available(&dir, &record) {
@@ -1297,6 +1316,59 @@ mod tests {
         // Without a backup root the rows still list, just without progress.
         let found = incomplete(&root, directory.path(), None).unwrap();
         assert!(found.interrupted.iter().all(|r| r.progress.is_none()));
+    }
+
+    #[test]
+    fn an_interrupted_wordpress_update_is_restorable_only_with_a_complete_bundle() {
+        let (directory, root) = state_root();
+        let scope = directory.path().join("wordpress-update/abc");
+        std::fs::create_dir_all(scope.join("transactions")).unwrap();
+        let with_bundle = RequestId::parse(REQUEST_ID).unwrap();
+        let without = RequestId::parse("223e4567-e89b-12d3-a456-426614174000").unwrap();
+        for id in [with_bundle, without] {
+            std::fs::write(
+                scope.join(format!("transactions/{id}.json")),
+                serde_json::to_vec(&TransactionState::start(id, None, "wordpress.updateCore"))
+                    .unwrap(),
+            )
+            .unwrap();
+        }
+        let backup_dir = tempfile::tempdir().unwrap();
+        let backups = ManagedRoot::open(&TrustedRoot::parse(backup_dir.path()).unwrap()).unwrap();
+        write_journal(
+            &backups,
+            "wordpress-updates",
+            r#"{"version":1,"steps":[{"step":"bundled","atUnixSecs":1},{"step":"updated","atUnixSecs":2}]}"#,
+        );
+        backups
+            .write_atomic(
+                &SiteRelativePath::parse(format!("wordpress-updates/{REQUEST_ID}/manifest.json"))
+                    .unwrap(),
+                br#"{"projectRoot":"/var/www/site"}"#,
+            )
+            .unwrap();
+        let found = incomplete(&root, directory.path(), Some(&backups)).unwrap();
+        let row = |id| {
+            found
+                .interrupted
+                .iter()
+                .find(|r| r.request_id == id)
+                .unwrap()
+        };
+        assert_eq!(
+            row(with_bundle).recovered_by,
+            Some("wordpress.restoreUpdate")
+        );
+        assert_eq!(
+            row(with_bundle)
+                .restore
+                .as_ref()
+                .map(|t| t.project_root.as_str()),
+            Some("/var/www/site")
+        );
+        // No bundle or manifest: listed, but nothing to offer.
+        assert_eq!(row(without).recovered_by, None);
+        assert!(row(without).restore.is_none());
     }
 
     #[test]
