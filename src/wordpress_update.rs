@@ -645,9 +645,7 @@ pub fn restore(
     .map_err(Error::Preflight)?
     {
         preflight::Outcome::Replay(replayed) => {
-            return replay(&scope, replayed, RESTORE_OPERATION).and_then(|result| {
-                serde_json::from_str(&result.output).map_err(|e| Error::Io(e.into()))
-            });
+            return replay(&scope, replayed, RESTORE_OPERATION);
         }
         preflight::Outcome::Proceed(value) => value,
     };
@@ -738,28 +736,57 @@ fn restore_bundle(
         )
     };
     record(ctx, id, Step::RollbackStarted);
-    // Files: empty the root (links are removed, never followed), then extract.
-    for entry in std::fs::read_dir(&req.root).map_err(Error::Io)? {
-        let entry = entry.map_err(Error::Io)?;
-        let path = entry.path();
-        if entry.file_type().map_err(Error::Io)?.is_dir() {
-            std::fs::remove_dir_all(&path).map_err(Error::Io)?;
-        } else {
-            std::fs::remove_file(&path).map_err(Error::Io)?;
+    // Files: emptied and extracted as the site's own UID/GID inside its
+    // container, so a link planted in the tree can lead nowhere the site
+    // could not already write (the engine itself never writes into it).
+    let as_site = |tail: Vec<String>, stdin: bool| {
+        let mut args = vec!["exec".to_owned()];
+        if stdin {
+            args.push("-i".into());
         }
+        args.extend([
+            "--user".into(),
+            format!("{}:{}", req.uid, req.gid),
+            req.container.as_str().into(),
+        ]);
+        args.extend(tail);
+        ProcessRequest::new(ctx.docker_program).args(args)
+    };
+    let emptied = process::run(
+        &as_site(
+            vec![
+                "find".into(),
+                req.root.display().to_string(),
+                "-mindepth".into(),
+                "1".into(),
+                "-delete".into(),
+            ],
+            false,
+        ),
+        &limits,
+        cancel,
+    )
+    .map_err(Error::Run)?;
+    if !ok(&emptied) {
+        return Err(Error::RecoveryRequired(
+            "the site files could not be removed",
+        ));
     }
     let archive = ctx
         .backup_root
         .open_regular_read(&rel("files.tar.gz"))
         .map_err(Error::Io)?;
     let extracted = process::run_with_stdin_handle(
-        &ProcessRequest::new(ctx.tar_program).args([
-            "-C".to_owned(),
-            req.root.display().to_string(),
-            "-xzpf".into(),
-            "-".into(),
-            "--numeric-owner".into(),
-        ]),
+        &as_site(
+            vec![
+                "tar".into(),
+                "-C".into(),
+                req.root.display().to_string(),
+                "-xzpf".into(),
+                "-".into(),
+            ],
+            true,
+        ),
         archive,
         &limits,
         cancel,
@@ -844,7 +871,11 @@ fn run_to_file(
     let _ = program;
     Ok(())
 }
-fn replay(scope: &ManagedRoot, id: RequestId, operation: &str) -> Result<UpdateResult, Error> {
+fn replay<T: serde::de::DeserializeOwned>(
+    scope: &ManagedRoot,
+    id: RequestId,
+    operation: &str,
+) -> Result<T, Error> {
     let loaded = state::load(
         scope,
         &SiteRelativePath::parse(format!("transactions/{id}.json")).unwrap(),
@@ -969,6 +1000,21 @@ mod tests {
             .expect("a system program")
     }
 
+    /// A `docker` that runs `exec ... <container> <command>` on this machine
+    /// (the site tree is a plain directory here) and answers every `wp` call
+    /// with success.
+    fn docker(directory: &std::path::Path) -> String {
+        use std::os::unix::fs::PermissionsExt;
+        let path = directory.join("docker");
+        std::fs::write(
+            &path,
+            "#!/bin/sh\nshift\n[ \"$1\" = \"-i\" ] && shift\nshift 2\nshift\ncase \"$1\" in wp) exit 0;; esac\nexec \"$@\"\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path.display().to_string()
+    }
+
     fn tar() -> &'static str {
         program(&["/usr/bin/tar", "/bin/tar"])
     }
@@ -1006,13 +1052,14 @@ mod tests {
 
     #[test]
     fn a_restore_puts_the_files_back_and_closes_nothing_else() {
-        let (_directory, state, backup, site) = fixture();
+        let (directory, state, backup, site) = fixture();
         std::fs::write(site.join("a.txt"), "before").unwrap();
         let (update, restore_request) = requests(&site);
+        let stand_in = docker(directory.path());
         let ctx = Context {
             engine_state: &state,
             backup_root: &backup,
-            docker_program: program(&["/usr/bin/true", "/bin/true"]),
+            docker_program: &stand_in,
             tar_program: tar(),
         };
         let cancel = CancellationToken::default();
@@ -1041,10 +1088,11 @@ mod tests {
         let (directory, state, backup, site) = fixture();
         std::fs::write(site.join("a.txt"), "before").unwrap();
         let (update, restore_request) = requests(&site);
+        let stand_in = docker(directory.path());
         let ctx = Context {
             engine_state: &state,
             backup_root: &backup,
-            docker_program: program(&["/usr/bin/true", "/bin/true"]),
+            docker_program: &stand_in,
             tar_program: tar(),
         };
         let cancel = CancellationToken::default();
@@ -1074,5 +1122,40 @@ mod tests {
         };
         let refused = restore(&ctx, &restore_request, &CancellationToken::default());
         assert!(matches!(refused, Err(Error::BundleMissing)), "{refused:?}");
+    }
+
+    #[test]
+    fn the_same_restore_asked_twice_gets_the_first_answer_back() {
+        let (directory, state, backup, site) = fixture();
+        std::fs::write(site.join("a.txt"), "before").unwrap();
+        let (update, _) = requests(&site);
+        let stand_in = docker(directory.path());
+        let ctx = Context {
+            engine_state: &state,
+            backup_root: &backup,
+            docker_program: &stand_in,
+            tar_program: tar(),
+        };
+        let cancel = CancellationToken::default();
+        execute(&ctx, &update, &cancel).unwrap();
+        let plan = format!(
+            r#"{{"container":"runtime-1","root":"{}","uid":1000,"gid":1000,"recoveryId":"{UPDATE_ID}"}}"#,
+            site.display()
+        );
+        let key = "323e4567-e89b-12d3-a456-426614174000";
+        let first = Request::parse_restore(&plan, RESTORE_ID, Some(key)).unwrap();
+        let done = restore(&ctx, &first, &cancel).unwrap();
+        std::fs::write(site.join("a.txt"), "changed later").unwrap();
+        let again =
+            Request::parse_restore(&plan, "423e4567-e89b-12d3-a456-426614174000", Some(key))
+                .unwrap();
+        let replayed = restore(&ctx, &again, &cancel).expect("the replay answers");
+        assert_eq!(replayed.outcome, done.outcome);
+        assert_eq!(replayed.completed_at_unix_secs, done.completed_at_unix_secs);
+        // Nothing ran a second time.
+        assert_eq!(
+            std::fs::read_to_string(site.join("a.txt")).unwrap(),
+            "changed later"
+        );
     }
 }
