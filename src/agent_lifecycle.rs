@@ -606,7 +606,7 @@ mod tests {
         ),
         (
             "bruteforce-guard",
-            "2b21b0b66bb3dd61f86bbfcbc3f7f502308df56dfbd9daf40bf97dce35ee6d9c",
+            "d20459851b7fb48a19dc52c5dfd80e5db542c5c45e6f03de182c7fef78e57a55",
         ),
         (
             "backup-restore-drill",

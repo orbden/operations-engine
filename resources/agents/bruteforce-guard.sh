@@ -139,34 +139,57 @@ def load_path_limits():
     return limits
 
 
+# `http(s)://host[:port]` of an absolute-form request target; nothing else is
+# accepted as absolute-form.
+ABSOLUTE_RE = re.compile(r"^https?://(?:[a-z0-9.-]+|\[[0-9a-f:.]+\])(?::\d{1,5})?(?=[/?]|$)", re.I)
+
+
 def path_of(uri):
-    """The request path as the web server resolves it. An absolute-form target
-    (`http://host/x`) loses its scheme and authority; only the first `?` ends
-    the path (a `#` is part of it, as in the request line); then it is decoded
-    once, lowercased, slashes collapsed, dot segments removed, leading slash
-    kept and a trailing slash restored. The patterns are matched on this form."""
+    """The canonical request path, or None when the target is not understood.
+
+    Origin-form (`/...`) and absolute-form `http(s)://host[:port]/...` are
+    understood; anything else (other schemes, `http:/x`, `*`, userinfo,
+    spaces, control characters, backslashes) is None. Only the first `?` ends
+    the path, `#` stays in it as in the request line. The path is decoded once,
+    lowercased, slashes collapsed, dot segments removed, the leading slash kept
+    and a trailing slash restored."""
+    if any(ord(c) <= 0x20 or ord(c) == 0x7F or c == "\\" for c in uri):
+        return None
     if not uri.startswith("/"):
-        uri = re.sub(r"^[a-z][a-z0-9+.-]*://[^/?]*", "", uri, flags=re.I)
+        m = ABSOLUTE_RE.match(uri)
+        if not m:
+            return None
+        uri = uri[m.end():]
+        if not uri.startswith("/"):
+            uri = "/" + uri
     p = urllib.parse.unquote(uri.split("?", 1)[0]).lower()
+    if any(ord(c) < 0x20 or ord(c) == 0x7F or c == "\\" for c in p):
+        return None
     p = re.sub(r"/{2,}", "/", p)
     trailing = p.endswith("/") or p.endswith("/.") or p.endswith("/..")
     p = posixpath.normpath("/" + p.lstrip("/"))
     return p + "/" if trailing and p != "/" else p
 
 
-# A script segment (`/wp-login.php/x.css`: PATH_INFO) is never static.
-SCRIPT_RE = re.compile(r"\.php(/|$)")
-
-
 def limit_matches(limit, host, uri):
     if host != limit["domain"]:
         return False
     p = path_of(uri)
-    if STATIC_RE.search(p) and not SCRIPT_RE.search(p):
+    if p is None:
+        # Fails closed: a target that cannot be understood is never exempt and
+        # counts toward the limit.
+        return True
+    # The web server runs the script named up to the first `.php`; whatever
+    # follows is PATH_INFO. Both forms are tested, and a path with a script
+    # segment is never static.
+    forms = [p]
+    if ".php" in p:
+        forms.append(p[: p.index(".php") + 4])
+    elif STATIC_RE.search(p):
         return False
-    if any(fnmatch.fnmatchcase(p, pat) for pat in limit["except"]):
+    if any(fnmatch.fnmatchcase(f, pat) for f in forms for pat in limit["except"]):
         return False
-    return any(fnmatch.fnmatchcase(p, pat) for pat in limit["patterns"])
+    return any(fnmatch.fnmatchcase(f, pat) for f in forms for pat in limit["patterns"])
 
 
 PATH_LIMITS = load_path_limits()
