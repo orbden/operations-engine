@@ -92,6 +92,21 @@ class Targets(unittest.TestCase):
                 continue
             self.assertFalse(hit(uri), repr(uri))
 
+    def test_an_exemption_is_tested_against_the_script_form_only(self):
+        def limited(except_patterns, uri):
+            limit = {"domain": "a.test", "patterns": ["/pub.php*", "/pub.php/*"], "except": except_patterns}
+            return ns["limit_matches"](limit, "a.test", uri)
+
+        # The script itself is exempt, with or without PATH_INFO: that request runs it.
+        self.assertFalse(limited(["/pub.php"], "/pub.php"))
+        self.assertFalse(limited(["/pub.php"], "/pub.php/extra"))
+        # A wildcard written for a path below the script cannot be bought with PATH_INFO.
+        self.assertTrue(limited(["/pub.php/*"], "/pub.php/extra"))
+        self.assertTrue(limited(["/pub.php/*"], "/pub.php"))
+        # The limits still apply to both forms.
+        self.assertTrue(limited([], "/pub.php/extra"))
+        self.assertTrue(limited(["/other.php"], "/pub.php/extra"))
+
     def test_other_domains_are_not_counted(self):
         self.assertFalse(ns["limit_matches"](LIMIT, "b.test", "/wp-login.php"))
         self.assertFalse(ns["limit_matches"](LIMIT, "b.test", "*"))
