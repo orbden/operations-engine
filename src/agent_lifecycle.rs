@@ -223,7 +223,7 @@ pub static AGENTS: [Agent; 7] = [
     },
     Agent {
         name: "error-log-digest",
-        version: "1.0.1",
+        version: "1.1.0",
         default_schedule: Some("0 8 * * *"),
         configurable_schedule: true,
         script: include_str!("../resources/agents/error-log-digest.sh"),
@@ -614,7 +614,7 @@ mod tests {
         ),
         (
             "error-log-digest",
-            "cb28312f74ae6e190cbc3126b47f8c8bcb9e456f47c1fc48df4b2548744d47ff",
+            "940e1dddc3a5a920909dd37e28ad08210fd10a807f9a9bf6e410cf8e3a15462d",
         ),
         (
             "cache-warmup",
