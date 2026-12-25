@@ -6,10 +6,19 @@ use std::{path::Path, process::Command};
 
 #[test]
 fn the_agent_library_passes_its_python_tests() {
+    run_python_tests("tests/agent_lib/test_wcp_agent_lib.py");
+}
+
+#[test]
+fn the_bruteforce_guard_path_rules_pass_their_python_tests() {
+    run_python_tests("tests/agent_lib/test_bruteforce_paths.py");
+}
+
+fn run_python_tests(test: &str) {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let output = match Command::new("python3")
         .arg("-I")
-        .arg(root.join("tests/agent_lib/test_wcp_agent_lib.py"))
+        .arg(root.join(test))
         .arg(root.join("resources/agents"))
         .output()
     {
