@@ -14,7 +14,8 @@
 //! - Without `merge` the file becomes exactly `values`; with it the other keys
 //!   already in the file are kept, so a panel can change one setting without
 //!   holding the secrets it must not display.
-//! - The agent must be installed (listed in `manifest.json`).
+//! - The agent must be installed (listed in `manifest.json`); the one exception is
+//!   `service-patch-window`, the engine's own channel file.
 //! - The file is replaced atomically (temporary file, `0600`, `fsync`,
 //!   `rename`) under a per-agent lock; writing what is already there changes
 //!   nothing and reports `changed: false`.
@@ -157,7 +158,10 @@ fn sync_dir(dir: &Path) {
 pub fn execute(dir: &Path, required_uid: u32, request: &Request) -> Result<Configured, Error> {
     let name = &request.name;
     let agents = dir.join("agents");
-    if !agent_run::installed(dir, name) {
+    if name == crate::service_patch_window::CONF_NAME {
+        // Engine-owned: the patch window reads this file, there is no agent to install.
+        fs::create_dir_all(&agents).map_err(|_| Error::Io)?;
+    } else if !agent_run::installed(dir, name) {
         return Err(Error::NotInstalled);
     }
     let lock = OpenOptions::new()
@@ -491,5 +495,20 @@ mod tests {
             apply(dir.path(), r#"{"name":"demo","values":{"A":"1"}}"#),
             Err(Error::Busy)
         );
+    }
+
+    #[test]
+    fn the_patch_window_file_needs_no_installed_agent_but_other_names_do() {
+        let dir = tempfile::tempdir().unwrap();
+        let json =
+            r#"{"name":"service-patch-window","values":{"CHANNEL_1_URL":"https://h.example/x"}}"#;
+        assert!(apply(dir.path(), json).unwrap().changed);
+        let path = dir.path().join("agents/service-patch-window.conf");
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        let other = r#"{"name":"not-installed","values":{"A":"1"}}"#;
+        assert_eq!(apply(dir.path(), other), Err(Error::NotInstalled));
     }
 }

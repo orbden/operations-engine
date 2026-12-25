@@ -279,9 +279,15 @@ pub fn timer_installed(unit_dir: &Path) -> bool {
     unit_dir.join(format!("{UNIT_NAME}.timer")).is_file()
 }
 
-/// The webhook channels the backup agents and the other agents already use:
-/// `/root/.wcp/notify.conf`, written by the panel.
-pub const NOTIFY_FILE: &str = "/root/.wcp/notify.conf";
+/// The name of the engine's own channel file, `agents/service-patch-window.conf`
+/// (`KEY=VALUE`, `0600`, written by `agent.configure`, which accepts this name
+/// without an installed agent). Same keys as the backup agent's file:
+/// `CHANNEL_<n>_TYPE`, `_URL`, `_ON` (`success`, `failure`).
+pub const CONF_NAME: &str = "service-patch-window";
+
+/// The shared `notify.conf` (JSON, written with every backup deploy): read
+/// only while `agents/service-patch-window.conf` does not exist.
+pub const NOTIFY_FILE: &str = "notify.conf";
 
 /// What to tell the channels about a run: the services that failed, or
 /// `None` when nothing failed (a successful or skipped run is not news).
@@ -321,41 +327,95 @@ pub fn failure_summary(last: &LastRun) -> Option<(String, serde_json::Value)> {
     Some((text, payload))
 }
 
-/// Posts `text`/`payload` to every enabled channel of `notify_file` that wants
-/// failures (the same file, gates and bodies as the agents' `notify()`), one
+/// `(type, address)` of every channel that wants failures. The own file wins
+/// as soon as it exists, even when it holds no channel (a channel that was
+/// taken back must not come back from `notify.conf`); a file that cannot be
+/// read, or that others can access, means no channels. Only `https://`.
+fn failure_channels(dir: &Path, uid: u32) -> Vec<(String, String)> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let own = crate::agent_helper::config::conf_path(dir, CONF_NAME);
+    let secure = match std::fs::symlink_metadata(&own) {
+        Ok(meta) => {
+            Some(meta.is_file() && meta.uid() == uid && meta.permissions().mode() & 0o077 == 0)
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(_) => return Vec::new(),
+    };
+    let https = |url: &str| url.starts_with("https://") && !url.contains(char::is_whitespace);
+    match secure {
+        Some(false) => Vec::new(),
+        Some(true) => {
+            let Ok(Some(values)) = crate::agent_helper::config::read(dir, CONF_NAME, uid) else {
+                return Vec::new();
+            };
+            let mut slots: Vec<u32> = values
+                .keys()
+                .filter_map(|k| {
+                    k.strip_prefix("CHANNEL_")?
+                        .strip_suffix("_URL")?
+                        .parse()
+                        .ok()
+                })
+                .collect();
+            slots.sort_unstable();
+            slots
+                .into_iter()
+                .filter_map(|n| {
+                    let url = values.get(&format!("CHANNEL_{n}_URL"))?;
+                    let on = values.get(&format!("CHANNEL_{n}_ON"))?;
+                    (https(url) && on.split(',').any(|w| w == "failure")).then(|| {
+                        let kind = values.get(&format!("CHANNEL_{n}_TYPE"));
+                        (kind.cloned().unwrap_or_default(), url.clone())
+                    })
+                })
+                .collect()
+        }
+        None => {
+            let Ok(raw) = std::fs::read_to_string(dir.join(NOTIFY_FILE)) else {
+                return Vec::new();
+            };
+            let Ok(conf) = serde_json::from_str::<serde_json::Value>(&raw) else {
+                return Vec::new();
+            };
+            conf["channels"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|c| {
+                    c["enabled"].as_bool() != Some(false)
+                        && c["on_failure"].as_bool() != Some(false)
+                })
+                .filter_map(|c| {
+                    let url = c["webhook_url"].as_str().filter(|u| https(u))?;
+                    Some((
+                        c["type"].as_str().unwrap_or("webhook").to_owned(),
+                        url.to_owned(),
+                    ))
+                })
+                .collect()
+        }
+    }
+}
+
+/// Posts `text`/`payload` to every channel of the state directory `dir` that
+/// wants failures (the same gates and bodies as the agents' `notify()`), one
 /// `post(url, body)` each. Returns how many were sent. A missing or broken
 /// file sends nothing; a failed post is not retried and never fails the run.
 pub fn notify_failure(
-    notify_file: &Path,
+    dir: &Path,
+    uid: u32,
     text: &str,
     payload: &serde_json::Value,
     post: &mut dyn FnMut(&str, &str) -> bool,
 ) -> usize {
-    let Ok(raw) = std::fs::read_to_string(notify_file) else {
-        return 0;
-    };
-    let Ok(conf) = serde_json::from_str::<serde_json::Value>(&raw) else {
-        return 0;
-    };
     let mut sent = 0;
-    for channel in conf["channels"].as_array().into_iter().flatten() {
-        if channel["enabled"].as_bool() == Some(false)
-            || channel["on_failure"].as_bool() == Some(false)
-        {
-            continue;
-        }
-        let Some(url) = channel["webhook_url"]
-            .as_str()
-            .filter(|u| u.starts_with("https://"))
-        else {
-            continue;
-        };
-        let body = match channel["type"].as_str().unwrap_or("webhook") {
+    for (kind, url) in failure_channels(dir, uid) {
+        let body = match kind.as_str() {
             "slack" => serde_json::json!({"text": text, "username": "OrbDen Engine"}),
             "discord" => serde_json::json!({"content": text}),
             _ => payload.clone(),
         };
-        if post(url, &body.to_string()) {
+        if post(&url, &body.to_string()) {
             sent += 1;
         }
     }
@@ -717,7 +777,7 @@ mod tests {
         )
         .unwrap();
         let mut posted = Vec::new();
-        let sent = notify_failure(&file, &text, &payload, &mut |url, body| {
+        let sent = notify_failure(dir.path(), uid(), &text, &payload, &mut |url, body| {
             posted.push((url.to_owned(), body.to_owned()));
             true
         });
@@ -735,10 +795,19 @@ mod tests {
         assert!(posted[1].1.contains("\"content\""));
         assert!(posted[2].1.contains("\"event\":\"service-patch-window\""));
         // A failed post is not counted and nothing else breaks.
-        assert_eq!(notify_failure(&file, &text, &payload, &mut |_, _| false), 0);
+        assert_eq!(
+            notify_failure(dir.path(), uid(), &text, &payload, &mut |_, _| false),
+            0
+        );
         // No file, no channels.
         assert_eq!(
-            notify_failure(&dir.path().join("none"), &text, &payload, &mut |_, _| true),
+            notify_failure(
+                &dir.path().join("none"),
+                uid(),
+                &text,
+                &payload,
+                &mut |_, _| true
+            ),
             0
         );
     }
@@ -810,5 +879,74 @@ mod tests {
         );
         std::fs::write(&path, "{broken").unwrap();
         assert!(load(&path).is_err());
+    }
+
+    fn uid() -> u32 {
+        // SAFETY: geteuid has no preconditions.
+        unsafe { libc::geteuid() }
+    }
+
+    fn sent_to(dir: &Path) -> Vec<String> {
+        let mut urls = Vec::new();
+        notify_failure(
+            dir,
+            uid(),
+            "t",
+            &serde_json::json!({"e": 1}),
+            &mut |url, body| {
+                urls.push(format!("{url} {}", body.contains("\"text\"")));
+                true
+            },
+        );
+        urls
+    }
+
+    fn write_own(dir: &Path, text: &str, mode: u32) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::create_dir_all(dir.join("agents")).unwrap();
+        let path = dir.join("agents/service-patch-window.conf");
+        std::fs::write(&path, text).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    #[test]
+    fn the_own_file_replaces_notify_conf_as_soon_as_it_exists() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("notify.conf"),
+            r#"{"channels":[{"type":"webhook","webhook_url":"https://old.example/x"}]}"#,
+        )
+        .unwrap();
+        // Not migrated yet: the shared file still works.
+        assert_eq!(sent_to(dir.path()), ["https://old.example/x false"]);
+        write_own(
+            dir.path(),
+            "CHANNEL_1_TYPE=slack\nCHANNEL_1_URL=https://new.example/s\nCHANNEL_1_ON=failure\n\
+             CHANNEL_2_TYPE=webhook\nCHANNEL_2_URL=https://quiet.example/\nCHANNEL_2_ON=success\n\
+             CHANNEL_3_TYPE=webhook\nCHANNEL_3_URL=http://plain.example/\nCHANNEL_3_ON=failure\n\
+             CHANNEL_4_TYPE=webhook\nCHANNEL_4_URL=https://a b.example/\nCHANNEL_4_ON=failure\n\
+             CHANNEL_10_TYPE=discord\nCHANNEL_10_URL=https://new.example/d\nCHANNEL_10_ON=success,failure\n",
+            0o600,
+        );
+        assert_eq!(
+            sent_to(dir.path()),
+            ["https://new.example/s true", "https://new.example/d false"]
+        );
+        // An empty file means "none", not "back to notify.conf".
+        write_own(dir.path(), "# none\n", 0o600);
+        assert!(sent_to(dir.path()).is_empty());
+    }
+
+    #[test]
+    fn an_own_file_others_can_read_or_that_is_broken_sends_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let text =
+            "CHANNEL_1_TYPE=webhook\nCHANNEL_1_URL=https://new.example/s\nCHANNEL_1_ON=failure\n";
+        write_own(dir.path(), text, 0o644);
+        assert!(sent_to(dir.path()).is_empty());
+        write_own(dir.path(), "not a pair\n", 0o600);
+        assert!(sent_to(dir.path()).is_empty());
+        write_own(dir.path(), text, 0o600);
+        assert_eq!(sent_to(dir.path()).len(), 1);
     }
 }

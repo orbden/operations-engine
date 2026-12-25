@@ -589,7 +589,9 @@ fn run_automatic(request_id: &str) -> Result<Response, ResponseBuildError> {
         Ok(last) => {
             if let Some((text, payload)) = automatic::failure_summary(&last) {
                 crate::service_patch_window::notify_failure(
-                    std::path::Path::new(crate::service_patch_window::NOTIFY_FILE),
+                    &crate::agent_helper::state_dir(),
+                    // SAFETY: geteuid has no preconditions.
+                    unsafe { libc::geteuid() },
                     &text,
                     &payload,
                     &mut crate::service_patch_window::curl_post,

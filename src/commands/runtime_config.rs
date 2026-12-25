@@ -735,7 +735,9 @@ fn run_patch_window(request_id: &str) -> Result<Response, ResponseBuildError> {
             // so it reaches the owner with the panel closed. Best effort.
             if let Some((text, payload)) = window::failure_summary(&last) {
                 window::notify_failure(
-                    std::path::Path::new(window::NOTIFY_FILE),
+                    &crate::agent_helper::state_dir(),
+                    // SAFETY: geteuid has no preconditions.
+                    unsafe { libc::geteuid() },
                     &text,
                     &payload,
                     &mut window::curl_post,

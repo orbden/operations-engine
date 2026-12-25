@@ -1115,8 +1115,13 @@ needs a new approval.
 
 A run with a `failed` target is also told to the webhook channels the agents
 use, from the engine itself, so it reaches the owner with the panel closed: it
-reads `/root/.wcp/notify.conf` (written by the panel), skips channels that are
-disabled, have `on_failure` false or are not `https://`, and posts the same
+reads its own `/root/.wcp/agents/service-patch-window.conf` (`KEY=VALUE`, `0600`,
+written with `agent.configure`, which accepts the name `service-patch-window`
+without an installed agent; `CHANNEL_<n>_TYPE`, `_URL`, `_ON` with `success` and/or
+`failure`; a file others can access or that cannot be read means no channels),
+and only while that file does not exist the older `/root/.wcp/notify.conf` (written
+by the panel). It skips channels that do not list `failure` (or, in `notify.conf`,
+are disabled or have `on_failure` false) and addresses that are not `https://`, and posts the same
 bodies as the agents (Slack `text`, Discord `content`, otherwise
 `{"event":"service-patch-window","status":"failed",...}`) with names and the
 engine's short reasons only. The address and body go to `curl` on stdin, never
