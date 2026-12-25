@@ -214,7 +214,7 @@ pub static AGENTS: [Agent; 7] = [
     },
     Agent {
         name: "backup-restore-drill",
-        version: "1.4.1",
+        version: "1.5.0",
         default_schedule: Some("0 3 * * *"),
         configurable_schedule: true,
         script: include_str!("../resources/agents/backup-restore-drill.sh"),
@@ -610,7 +610,7 @@ mod tests {
         ),
         (
             "backup-restore-drill",
-            "6abf1cc12aa91b1c4a20b3900853516aaea00747759d4d3bcdff6eb6acdb0639",
+            "124454d00d0a4d74f7618bd7dbc4e8c0ff2670d99b8a804e769e8e0a5aa07d24",
         ),
         (
             "error-log-digest",
