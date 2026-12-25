@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # wcp-agent: bruteforce-guard
-# wcp-agent-version: 2.2.0
+# wcp-agent-version: 2.2.1
 # wcp-agent-description: Fail2Ban-style brute-force protection for wp-login and general Caddy abuse. Bans in the ingress Caddy (a `remote_ip` block every route imports) instead of iptables, since containerized (Docker bridge + published-port) traffic is NAT'd through DOCKER-USER/FORWARD, not INPUT, so classic fail2ban bans never actually apply. The ban list is applied by the Operations Engine (`ingress.applyBans`), never by editing route files.
 #
 # Run modes:
@@ -26,7 +26,7 @@ APPLY_ONLY=0
 export APPLY_ONLY
 
 python3 - << 'PYEOF'
-import fnmatch, glob, json, os, re, sys, time, urllib.parse, uuid
+import fnmatch, glob, json, os, posixpath, re, sys, time, urllib.parse, uuid
 
 WCP_DIR        = os.environ.get("WCP_DIR", "/root/.wcp")
 LOG_GLOB       = os.environ["LOG_GLOB"]
@@ -140,15 +140,25 @@ def load_path_limits():
 
 
 def path_of(uri):
+    """The request path as the web server resolves it: decoded once,
+    lowercased, slashes collapsed, dot segments removed, leading slash kept and
+    a trailing slash restored. The patterns are matched on this form only."""
     p = urllib.parse.unquote(uri.split("?", 1)[0].split("#", 1)[0]).lower()
-    return re.sub(r"/{2,}", "/", p)
+    p = re.sub(r"/{2,}", "/", p)
+    trailing = p.endswith("/") or p.endswith("/.") or p.endswith("/..")
+    p = posixpath.normpath("/" + p.lstrip("/"))
+    return p + "/" if trailing and p != "/" else p
+
+
+# A script segment (`/wp-login.php/x.css`: PATH_INFO) is never static.
+SCRIPT_RE = re.compile(r"\.php(/|$)")
 
 
 def limit_matches(limit, host, uri):
     if host != limit["domain"]:
         return False
     p = path_of(uri)
-    if STATIC_RE.search(p):
+    if STATIC_RE.search(p) and not SCRIPT_RE.search(p):
         return False
     if any(fnmatch.fnmatchcase(p, pat) for pat in limit["except"]):
         return False
