@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # wcp-agent: bruteforce-guard
-# wcp-agent-version: 2.2.1
+# wcp-agent-version: 2.2.2
 # wcp-agent-description: Fail2Ban-style brute-force protection for wp-login and general Caddy abuse. Bans in the ingress Caddy (a `remote_ip` block every route imports) instead of iptables, since containerized (Docker bridge + published-port) traffic is NAT'd through DOCKER-USER/FORWARD, not INPUT, so classic fail2ban bans never actually apply. The ban list is applied by the Operations Engine (`ingress.applyBans`), never by editing route files.
 #
 # Run modes:
@@ -140,10 +140,14 @@ def load_path_limits():
 
 
 def path_of(uri):
-    """The request path as the web server resolves it: decoded once,
-    lowercased, slashes collapsed, dot segments removed, leading slash kept and
-    a trailing slash restored. The patterns are matched on this form only."""
-    p = urllib.parse.unquote(uri.split("?", 1)[0].split("#", 1)[0]).lower()
+    """The request path as the web server resolves it. An absolute-form target
+    (`http://host/x`) loses its scheme and authority; only the first `?` ends
+    the path (a `#` is part of it, as in the request line); then it is decoded
+    once, lowercased, slashes collapsed, dot segments removed, leading slash
+    kept and a trailing slash restored. The patterns are matched on this form."""
+    if not uri.startswith("/"):
+        uri = re.sub(r"^[a-z][a-z0-9+.-]*://[^/?]*", "", uri, flags=re.I)
+    p = urllib.parse.unquote(uri.split("?", 1)[0]).lower()
     p = re.sub(r"/{2,}", "/", p)
     trailing = p.endswith("/") or p.endswith("/.") or p.endswith("/..")
     p = posixpath.normpath("/" + p.lstrip("/"))

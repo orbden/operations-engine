@@ -205,7 +205,7 @@ pub static AGENTS: [Agent; 7] = [
     },
     Agent {
         name: GUARD_NAME,
-        version: "2.2.1",
+        version: "2.2.2",
         default_schedule: Some("* * * * *"),
         configurable_schedule: false,
         script: include_str!("../resources/agents/bruteforce-guard.sh"),
@@ -606,7 +606,7 @@ mod tests {
         ),
         (
             "bruteforce-guard",
-            "88e99277b332cd8393b3e17cee1cb14c51d1ab621569c19c75f3c6115e79f5fe",
+            "2b21b0b66bb3dd61f86bbfcbc3f7f502308df56dfbd9daf40bf97dce35ee6d9c",
         ),
         (
             "backup-restore-drill",
