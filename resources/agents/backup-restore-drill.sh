@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # wcp-agent: backup-restore-drill
-# wcp-agent-version: 1.4.1
+# wcp-agent-version: 1.5.0
 # wcp-agent-description: Verifies database restores and downloads file snapshots into an isolated temporary directory
 
 set -euo pipefail
@@ -15,7 +15,7 @@ from pathlib import Path
 
 WCP_DIR = Path(os.environ.get("WCP_DIR", "/root/.wcp"))
 sys.path.insert(0, str(WCP_DIR / "agents"))
-from wcp_agent_lib import log_entry, notify, run, shell_quote, database_dump_command, sql_digest, compose_service_container
+from wcp_agent_lib import log_entry, notify, notify_channels, read_agent_conf, channels_from_conf, run, shell_quote, database_dump_command, sql_digest, compose_service_container
 
 backup_dir = WCP_DIR / "backups"
 backup_dir.mkdir(parents=True, exist_ok=True)
@@ -203,7 +203,13 @@ except Exception as e:
     result["error"] = str(e)
 result["duration_s"] = int(time.time() - start)
 log_entry(str(WCP_DIR / "logs/restore-drill.log"), result)
-notify(str(WCP_DIR / "notify.conf"), is_failure=result["status"] != "ok", is_success=result["status"] == "ok",
-       summary_text=f"Restore drill: {result['status']}", event_payload=result, username="WCP Restore Drill")
+_notify_args = dict(is_failure=result["status"] != "ok", is_success=result["status"] == "ok",
+                    summary_text=f"Restore drill: {result['status']}", event_payload=result, username="WCP Restore Drill")
+# Own channel file (0600, written by `ops-engine agent configure`); the shared notify.conf only until it exists.
+_agent_conf = read_agent_conf(str(WCP_DIR / "agents" / "backup-restore-drill.conf"))
+if _agent_conf is None:
+    notify(str(WCP_DIR / "notify.conf"), **_notify_args)
+else:
+    notify_channels(channels_from_conf(_agent_conf), **_notify_args)
 sys.exit(0 if result["status"] == "ok" else 1)
 PYEOF
