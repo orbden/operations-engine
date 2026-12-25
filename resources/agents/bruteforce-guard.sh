@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # wcp-agent: bruteforce-guard
-# wcp-agent-version: 2.1.2
+# wcp-agent-version: 2.2.0
 # wcp-agent-description: Fail2Ban-style brute-force protection for wp-login and general Caddy abuse. Bans in the ingress Caddy (a `remote_ip` block every route imports) instead of iptables, since containerized (Docker bridge + published-port) traffic is NAT'd through DOCKER-USER/FORWARD, not INPUT, so classic fail2ban bans never actually apply. The ban list is applied by the Operations Engine (`ingress.applyBans`), never by editing route files.
 #
 # Run modes:
@@ -51,9 +51,12 @@ EVENTS_FILE  = os.path.join(WCP_DIR, "bruteforce-events.jsonl")
 APPLIED_FILE = os.path.join(WCP_DIR, "bruteforce-applied.txt")
 REQUEST_FILE = os.path.join(WCP_DIR, "bruteforce-apply-request.json")
 NOTIFY_FILE  = os.path.join(WCP_DIR, "notify.conf")
+# Written by `ops-engine agent configure` (0600, KEY=VALUE, holds the channel addresses).
+# Until it exists the channels still come from the shared notify.conf.
+AGENT_CONF   = os.path.join(WCP_DIR, "agents", "bruteforce-guard.conf")
 
 sys.path.insert(0, os.path.join(WCP_DIR, "agents"))
-from wcp_agent_lib import make_logger, notify as _notify, read_json, run_argv, write_json
+from wcp_agent_lib import make_logger, notify as _notify, notify_channels as _notify_channels, read_agent_conf, channels_from_conf, read_json, run_argv, write_json
 
 os.makedirs(WCP_DIR, exist_ok=True)
 open(BANS_FILE, "a").close()
@@ -203,14 +206,18 @@ def ban_ip(ip, jail, banmin, hits):
     banned_ip_set.add(ip)
     write_bans(bans)
     log_event({"ts": now, "action": "ban", "ip": ip, "jail": jail, "hits": hits})
-    _notify(
-        NOTIFY_FILE,
+    args = dict(
         is_failure=True,
         is_success=False,
         summary_text=f"Banned {ip} ({jail} jail, {hits} hits)",
         event_payload={"event": "bruteforce_ban", "ts": now, "ip": ip, "jail": jail, "hits": hits},
         username="WCP Bruteforce Guard",
     )
+    conf = read_agent_conf(AGENT_CONF)
+    if conf is None:
+        _notify(NOTIFY_FILE, **args)
+    else:
+        _notify_channels(channels_from_conf(conf), **args)
 
 
 if not APPLY_ONLY:

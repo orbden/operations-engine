@@ -14,8 +14,8 @@
 //! - Without `merge` the file becomes exactly `values`; with it the other keys
 //!   already in the file are kept, so a panel can change one setting without
 //!   holding the secrets it must not display.
-//! - The agent must be installed (listed in `manifest.json`); the one exception is
-//!   `service-patch-window`, the engine's own channel file.
+//! - The agent must be installed (listed in `manifest.json`); the exceptions are
+//!   `service-patch-window`, the engine's own channel file, and `bruteforce-guard`.
 //! - The file is replaced atomically (temporary file, `0600`, `fsync`,
 //!   `rename`) under a per-agent lock; writing what is already there changes
 //!   nothing and reports `changed: false`.
@@ -158,8 +158,10 @@ fn sync_dir(dir: &Path) {
 pub fn execute(dir: &Path, required_uid: u32, request: &Request) -> Result<Configured, Error> {
     let name = &request.name;
     let agents = dir.join("agents");
-    if name == crate::service_patch_window::CONF_NAME {
-        // Engine-owned: the patch window reads this file, there is no agent to install.
+    if name == crate::service_patch_window::CONF_NAME || name == crate::agent_lifecycle::GUARD_NAME
+    {
+        // The patch window is engine-owned; the guard is optional, so its file is written (and
+        // emptied) whether or not it is installed, and no address outlives a removed guard.
         fs::create_dir_all(&agents).map_err(|_| Error::Io)?;
     } else if !agent_run::installed(dir, name) {
         return Err(Error::NotInstalled);
@@ -508,6 +510,10 @@ mod tests {
             fs::metadata(&path).unwrap().permissions().mode() & 0o777,
             0o600
         );
+        let guard =
+            r#"{"name":"bruteforce-guard","values":{"CHANNEL_1_URL":"https://h.example/x"}}"#;
+        assert!(apply(dir.path(), guard).unwrap().changed);
+        assert!(dir.path().join("agents/bruteforce-guard.conf").is_file());
         let other = r#"{"name":"not-installed","values":{"A":"1"}}"#;
         assert_eq!(apply(dir.path(), other), Err(Error::NotInstalled));
     }
