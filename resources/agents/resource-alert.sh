@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # wcp-agent: resource-alert
-# wcp-agent-version: 1.3.0
+# wcp-agent-version: 1.4.0
 # wcp-agent-description: CPU/RAM/Disk threshold monitor - writes alerts to /root/.wcp/resource-alerts.jsonl
 
 set -euo pipefail
@@ -23,7 +23,9 @@ CONF_FILE    = os.path.join(WCP_DIR, "resource-alert.conf")
 LOG_FILE     = os.path.join(WCP_DIR, "resource-alerts.jsonl")
 STATE_FILE   = os.path.join(WCP_DIR, "resource-alert.state")
 NOTIFY_FILE  = os.path.join(WCP_DIR, "notify.conf")
-# Written by `ops-engine agent configure` (0600, KEY=VALUE): WEBHOOK_URL is a secret.
+# Written by `ops-engine agent configure` (0600, KEY=VALUE): WEBHOOK_URL and the CHANNEL_<n>_URL
+# addresses are secrets. Channels come from this file once it holds CHANNELS_SET=1 (the panel
+# writes it with the channels); until then, the shared notify.conf.
 AGENT_CONF   = os.path.join(WCP_DIR, "agents", "resource-alert.conf")
 MAX_SENDS_PER_HOUR = 6
 SERVER_SENT_METRICS = ("disk", "ram", "backup_missed")
@@ -34,7 +36,7 @@ BACKUP_COOLDOWN_SEC = 86400
 MAX_LINES    = 10000
 
 sys.path.insert(0, os.path.join(WCP_DIR, "agents"))
-from wcp_agent_lib import make_logger, notify as _notify, read_json, run, write_json
+from wcp_agent_lib import make_logger, notify as _notify, notify_channels as _notify_channels, read_agent_conf, channels_from_conf, read_json, run, write_json
 
 os.makedirs(WCP_DIR, exist_ok=True)
 open(LOG_FILE, "a").close()
@@ -103,14 +105,15 @@ def emit(metric, value, threshold, mount=None):
     summary = f"Resource alert: {metric} at {value}% (threshold {threshold}%)"
     if mount is not None:
         summary += f" on {mount}"
-    _notify(
-        NOTIFY_FILE,
-        is_failure=True,
-        is_success=False,
-        summary_text=summary,
-        event_payload={"event": "resource_alert", **entry},
-        username="WCP Resource Alert",
-    )
+    args = dict(is_failure=True, is_success=False, summary_text=summary,
+                event_payload={"event": "resource_alert", **entry}, username="WCP Resource Alert")
+    file_conf = read_agent_conf(AGENT_CONF)
+    # The file also holds WEBHOOK_URL (older servers), so only CHANNELS_SET moves the channels here.
+    # An unreadable or group/world-readable file gives {} = no channels, never notify.conf.
+    if file_conf is None or (file_conf and "CHANNELS_SET" not in file_conf):
+        _notify(NOTIFY_FILE, **args)
+    else:
+        _notify_channels(channels_from_conf(file_conf), **args)
 
 
 # ── CPU - use /proc/stat for a 1-second sample ───────────────────────────────
