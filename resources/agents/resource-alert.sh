@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # wcp-agent: resource-alert
-# wcp-agent-version: 1.1.0
+# wcp-agent-version: 1.2.0
 # wcp-agent-description: CPU/RAM/Disk threshold monitor - writes alerts to /root/.wcp/resource-alerts.jsonl
 
 set -euo pipefail
@@ -26,7 +26,7 @@ NOTIFY_FILE  = os.path.join(WCP_DIR, "notify.conf")
 # Written by `ops-engine agent configure` (0600, KEY=VALUE): WEBHOOK_URL is a secret.
 AGENT_CONF   = os.path.join(WCP_DIR, "agents", "resource-alert.conf")
 MAX_SENDS_PER_HOUR = 6
-SERVER_SENT_METRICS = ("disk",)
+SERVER_SENT_METRICS = ("disk", "ram")
 MAX_LINES    = 10000
 
 sys.path.insert(0, os.path.join(WCP_DIR, "agents"))
