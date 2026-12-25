@@ -187,7 +187,7 @@ pub static AGENTS: [Agent; 7] = [
     },
     Agent {
         name: "resource-alert",
-        version: "1.1.0",
+        version: "1.2.0",
         default_schedule: Some("*/5 * * * *"),
         configurable_schedule: false,
         script: include_str!("../resources/agents/resource-alert.sh"),
@@ -598,7 +598,7 @@ mod tests {
         ),
         (
             "resource-alert",
-            "09d6e772f267ca1f23b06da46a69451f32ea95be2a1e2346759663cf26082435",
+            "4e510e26c1a61c405a6e7213e853a0f64152b0ba177efbaa23c3c51bf272ffb9",
         ),
         (
             "backup-agent",
