@@ -4,15 +4,21 @@ argument."""
 import re, sys, unittest, urllib.parse, posixpath, fnmatch
 from pathlib import Path
 
-src = (Path(sys.argv.pop(1)) / "bruteforce-guard.sh").read_text()
+agents_dir = Path(sys.argv.pop(1))
+src = (agents_dir / "bruteforce-guard.sh").read_text()
 ns = {"re": re, "urllib": urllib, "posixpath": posixpath, "fnmatch": fnmatch}
 for name in ("STATIC_RE = ", "def path_of", "SCRIPT_RE = ", "def limit_matches"):
     start = src.index(name)
     end = src.index("\n\n\n", start) if name.startswith("def") else src.index("\n", start)
     exec(src[start:end], ns)
 
-LIMIT = {"domain": "a.test", "except": ["/wp-admin/admin-ajax.php"],
-         "patterns": ["/wp-login.php*", "/wp-admin/*", "/wp-admin"]}
+# The exact WordPress patterns of the engine's catalog (the guard matches what
+# the engine wrote into the admin-paths header).
+catalog = (agents_dir.parent.parent / "src/ingress/admin_paths.rs").read_text()
+wordpress = catalog[catalog.index('kind: "wordpress"'):catalog.index('kind: "drupal"')]
+quoted = lambda key: [x for m in re.findall(key + r": &\[([^\]]*)\]", wordpress) for x in re.findall(r'"([^"]*)"', m)]
+LIMIT = {"domain": "a.test", "except": quoted("except"), "patterns": quoted("paths")}
+assert "/wp-login.php/*" in LIMIT["patterns"] and "/wp-admin/*" in LIMIT["patterns"], LIMIT
 
 
 class Paths(unittest.TestCase):
@@ -40,6 +46,16 @@ class Paths(unittest.TestCase):
             "/wp-login.php": True,
             "/wp-login.php/x.css": True,
             "/wp-login.php/x.js": True,
+            "/wp-login.php/x": True,
+            "/wp-login.php/": True,
+            "/wp-login.php%2fx": True,
+            "/wp-login.php/%2e%2e/wp-login.php/y": True,
+            "/WP-LOGIN.PHP/x.CSS": True,
+            "/wp-login.php%252fx": False,
+            "/wp-login.phpx": False,
+            "/wp-content/themes/t/style.css": False,
+            "/wp-content/uploads/a.png": False,
+            "/wp-admin/admin-post.php": False,
             "/wp-admin/../wp-login.php": True,
             "/%2e/wp-login.php": True,
             "/wp-admin/x.php/y.png": True,

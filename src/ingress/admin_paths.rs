@@ -76,7 +76,7 @@ pub const CATALOG: &[KindCatalog] = &[
         entries: &[
             CatalogEntry {
                 id: "login",
-                paths: &["/wp-login.php"],
+                paths: &["/wp-login.php", "/wp-login.php/*"],
                 except: &[],
             },
             CatalogEntry {
@@ -579,7 +579,7 @@ mod tests {
         .unwrap();
         let content = req.content().unwrap();
         assert!(content.contains("host a.test\n"), "{content}");
-        assert!(content.contains("path /wp-login.php /wp-admin /wp-admin/*\n"));
+        assert!(content.contains("path /wp-login.php /wp-login.php/* /wp-admin /wp-admin/*\n"));
         assert!(content.contains("not path /wp-admin/admin-ajax.php /wp-admin/admin-post.php\n"));
         assert!(content.contains("not remote_ip 10.0.0.0/8 203.0.113.9\n"));
         assert!(content.contains("403\n"));
@@ -647,7 +647,9 @@ mod tests {
         assert!(
             header.contains("\"rateLimit\":{\"maxHits\":30,\"windowMinutes\":5,\"banMinutes\":60}")
         );
-        assert!(header.contains("\"patterns\":[\"/wp-login.php\",\"/wp-admin\",\"/wp-admin/*\"]"));
+        assert!(header.contains(
+            "\"patterns\":[\"/wp-login.php\",\"/wp-login.php/*\",\"/wp-admin\",\"/wp-admin/*\"]"
+        ));
         assert!(header.contains("\"except\":[\"/wp-admin/admin-ajax.php\""));
     }
 
