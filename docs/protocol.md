@@ -1246,7 +1246,7 @@ running image's digests, as `security.affected` does) goes through the same repl
 accepted rule, never from a caller. Nothing else is updated. A runtime whose state is unknown or that is already
 patched is not touched. A fix that fails is recorded with the engine's short reason and blocked: the next run
 skips it until the mode is confirmed again. A failure is also posted to the webhook channels of
-`/root/.wcp/notify.conf`. The result is `{atUnixSecs, results:[{service, fixId, outcome, message?}]}` with
+the patch window (its own `agents/service-patch-window.conf`, then `notify.conf` only while that file is missing). The result is `{atUnixSecs, results:[{service, fixId, outcome, message?}]}` with
 `outcome` one of `updated`, `alreadyCurrent`, `skipped`, `failed`; without a fresh feed the single result is
 `skipped`.
 
