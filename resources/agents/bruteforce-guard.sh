@@ -187,7 +187,10 @@ def limit_matches(limit, host, uri):
         forms.append(p[: p.index(".php") + 4])
     elif STATIC_RE.search(p):
         return False
-    if any(fnmatch.fnmatchcase(f, pat) for f in forms for pat in limit["except"]):
+    # Exemptions are tested only against the most specific form (the script
+    # when there is one), so PATH_INFO cannot buy an exemption. `*` here may
+    # cross `/`; the catalog's exceptions are exact paths without wildcards.
+    if any(fnmatch.fnmatchcase(forms[-1], pat) for pat in limit["except"]):
         return False
     return any(fnmatch.fnmatchcase(f, pat) for f in forms for pat in limit["patterns"])
 
