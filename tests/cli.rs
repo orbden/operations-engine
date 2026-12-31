@@ -34,6 +34,25 @@ fn version_returns_protocol_envelope() {
 }
 
 #[test]
+#[cfg(unix)]
+fn backup_verify_local_reports_a_protocol_failure_for_a_missing_request() {
+    let dir = tempfile::tempdir().unwrap();
+    let output = Command::cargo_bin("ops-engine")
+        .unwrap()
+        .args(["backup", "verify-local", "--request-file"])
+        .arg(dir.path().join("missing.json"))
+        .assert()
+        .failure()
+        .get_output()
+        .stdout
+        .clone();
+    let response: Value = serde_json::from_slice(&output).unwrap();
+    assert_eq!(response["operation"], "backup.verifyLocal");
+    assert_eq!(response["ok"], false);
+    assert_eq!(response["error"]["code"], "INVALID_INPUT");
+}
+
+#[test]
 fn capabilities_describe_only_implemented_operations() {
     let response = run_json(&["capabilities"]);
 
@@ -48,6 +67,7 @@ fn capabilities_describe_only_implemented_operations() {
             "operation.list",
             "operation.incomplete",
             "backup.delete",
+            "backup.verifyLocal",
             "backup.discardPartial",
             "backup.recoverConfig",
             "backup.importRemote",

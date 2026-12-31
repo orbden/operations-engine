@@ -26,6 +26,8 @@ pub mod backup_install_rclone;
 pub mod backup_recover;
 pub mod backup_schedule;
 pub mod backup_trigger;
+#[cfg(unix)]
+pub mod backup_verify;
 pub mod cli;
 pub mod clock;
 pub mod cms_cache;

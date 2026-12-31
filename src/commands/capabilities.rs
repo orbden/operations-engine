@@ -141,6 +141,7 @@ pub const OPERATIONS: &[&str] = &[
     "operation.list",
     "operation.incomplete",
     "backup.delete",
+    "backup.verifyLocal",
     "backup.discardPartial",
     "backup.recoverConfig",
     "backup.importRemote",

@@ -646,6 +646,29 @@ or escape through traversal or symlink resolution. Missing files are an
 idempotent success reported as `deleted: false`; transaction scope stores only
 a SHA-256 digest of the relative path.
 
+## `backup.verifyLocal`
+
+`ops-engine backup verify-local --request-file <file>` reads a root-owned JSON
+plan (up to 8 KiB) with `filePath` and an optional `expectedSha256` (64 lowercase
+hex digits). The path must name a regular, single-link `.sql` or `.sql.gz` file
+beneath `/root/db-backups`. The open is confined to the backup root and refuses
+a symlink in place of the dump.
+
+The result contains `bytes`, `uncompressedBytes`, `sha256` (of the stored
+bytes), `gzipVerified`, and `checkedAtUnixSecs`. For gzip, the engine streams
+every member through the decoder and checks its trailer. For plain SQL,
+`gzipVerified` is false and both lengths are equal. When a reference digest is
+supplied, success also means the digest matched. Missing files return
+`NOT_FOUND`, unsafe files or a 10 GiB limit breach (stored or uncompressed)
+return `INVALID_INPUT`, and empty dumps, corrupt gzip or digest mismatches
+return `ARTIFACT_VERIFICATION_FAILED`. A file replaced, deleted, or modified
+during the check returns `CONFLICT` and can be checked again.
+
+This is a read-only observation. It runs no SQL, creates no files or
+transaction records, and makes no claim that the dump can be restored.
+Clients should check the operation in `capabilities` and keep archive
+integrity separate from restore-drill results.
+
 ## `backup.createDatabase`
 
 `backup create-database` accepts a root-owned JSON request containing a
@@ -712,6 +735,18 @@ each database from its own line: a line whose container exists but is not
 running, or does not answer, fails the job; a line that was never created is
 recorded as `absent` in the snapshot manifest. The restore drill restores each
 database into its own line's image.
+
+The bundled `backup-restore-drill` 1.6.0 checks free disk space before starting
+each temporary MariaDB or PostgreSQL container. It uses the uncompressed size
+of the verified SQL dump and asks the local Docker daemon for its storage
+directory. The database estimate is three times the SQL size plus 512 MiB.
+The verification dump needs the SQL size plus the greater of 64 MiB or 10% of
+that size. When the Docker and backup directories share a filesystem, their
+estimates are added. An unavailable Docker storage directory or insufficient
+space stops the drill and is reported in the existing drill log. Available
+space can change during the run, and the actual database size depends on the
+data, indexes and engine. Normal cleanup removes the temporary container and
+its anonymous volumes.
 
 ## `backup.triggerNow`
 

@@ -357,6 +357,11 @@ pub enum BackupCommand {
         #[arg(long = "idempotency-key")]
         idempotency_key: Option<String>,
     },
+    /// Check the integrity of one local database dump.
+    VerifyLocal {
+        #[arg(long = "request-file")]
+        request_file: PathBuf,
+    },
 }
 
 impl BackupCommand {
@@ -374,6 +379,7 @@ impl BackupCommand {
             Self::ListScheduled => "backup.listScheduledDatabase",
             Self::RunScheduled { .. } => "backup.runScheduledDatabase",
             Self::Delete { .. } => "backup.delete",
+            Self::VerifyLocal { .. } => "backup.verifyLocal",
         }
     }
 }
