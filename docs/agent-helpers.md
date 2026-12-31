@@ -40,6 +40,19 @@ When an agent is managed by cron and its tagged lines are commented out,
 reinstalling it without a schedule keeps those lines paused. Passing a schedule
 for an agent that accepts one resumes scheduling.
 
+`resource-alert` 1.5.0 also uses the existing `backup:missed` webhook event for
+a stale remote backup. It matches enabled jobs to their global or individual
+cron lines and checks completed local snapshot generations published by
+`backup-agent`. A stale job adds `reason: "stale_archive"` and its numeric
+`job_id` to the server event. A missing or unreadable snapshot is unknown.
+The check uses publication evidence on the host. It does not list the remote
+or verify that the object is still there.
+
+A missed heartbeat takes precedence. The oldest overdue job by time beyond
+its allowed window shares the existing backup cooldown of at least 24 hours
+and the server-wide limit of six webhook attempts per hour. The agent reserves
+the cooldown before delivery under the existing agent lock.
+
 ```bash
 NAME=my-agent
 OPS="${OPS_ENGINE:-/usr/local/bin/ops-engine}"
