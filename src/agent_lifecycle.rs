@@ -214,7 +214,7 @@ pub static AGENTS: [Agent; 7] = [
     },
     Agent {
         name: "backup-restore-drill",
-        version: "1.5.0",
+        version: "1.6.0",
         default_schedule: Some("0 3 * * *"),
         configurable_schedule: true,
         script: include_str!("../resources/agents/backup-restore-drill.sh"),
@@ -401,6 +401,16 @@ pub fn current_schedule(tab: &str, name: &str) -> Option<Schedule> {
             .join(" ")
     };
     Schedule::parse(&text).ok()
+}
+
+/// An existing cron schedule is paused when all of the agent's lines are comments.
+#[cfg(unix)]
+pub(crate) fn cron_is_paused(tab: &str, name: &str) -> bool {
+    let mut lines = tab.lines().filter(|line| is_agent_line(line, name));
+    let is_comment = |line: &str| line.trim_start().starts_with('#');
+    lines
+        .next()
+        .is_some_and(|first| is_comment(first) && lines.all(is_comment))
 }
 
 /// The environment every scheduled agent starts with. Cron's own environment
@@ -610,7 +620,7 @@ mod tests {
         ),
         (
             "backup-restore-drill",
-            "124454d00d0a4d74f7618bd7dbc4e8c0ff2670d99b8a804e769e8e0a5aa07d24",
+            "c590c1a938123ef595e0ef56331b0b37b1287e21b248a82e9f70622624eac7b5",
         ),
         (
             "error-log-digest",

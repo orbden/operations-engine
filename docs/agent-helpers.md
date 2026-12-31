@@ -36,6 +36,10 @@ install or reinstall (a line written by an older engine gets them the next time
 the agent is installed). Call the binary as `$OPS_ENGINE`, with
 `/usr/local/bin/ops-engine` as the default.
 
+When an agent is managed by cron and its tagged lines are commented out,
+reinstalling it without a schedule keeps those lines paused. Passing a schedule
+for an agent that accepts one resumes scheduling.
+
 ```bash
 NAME=my-agent
 OPS="${OPS_ENGINE:-/usr/local/bin/ops-engine}"

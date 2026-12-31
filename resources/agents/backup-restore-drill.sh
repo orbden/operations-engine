@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # wcp-agent: backup-restore-drill
-# wcp-agent-version: 1.5.0
+# wcp-agent-version: 1.6.0
 # wcp-agent-description: Verifies database restores and downloads file snapshots into an isolated temporary directory
 
 set -euo pipefail
@@ -34,6 +34,24 @@ def checked(command, step):
     if result.returncode:
         raise RuntimeError(f"Restore verification failed while {step} (exit {result.returncode})")
     return result.stdout.strip()
+
+
+def require_disk_space(directory, needed, step):
+    free = shutil.disk_usage(directory).free
+    if needed > free:
+        raise RuntimeError(f"Insufficient space for {step}: {needed} bytes estimated, {free} bytes free")
+
+
+def check_database_restore_space(docker_root, scratch, sql_bytes):
+    # Allow for database tables, indexes and transaction logs, plus a separate
+    # copy of the SQL from the verification dump. This is a preflight estimate.
+    database_bytes = 3 * sql_bytes + 512 * 1024 * 1024
+    scratch_bytes = sql_bytes + max(64 * 1024 * 1024, sql_bytes // 10)
+    if docker_root.stat().st_dev == scratch.stat().st_dev:
+        require_disk_space(docker_root, database_bytes + scratch_bytes, "database restore and verification dump")
+    else:
+        require_disk_space(docker_root, database_bytes, "database restore")
+        require_disk_space(scratch, scratch_bytes, "verification dump")
 
 
 conf_path = WCP_DIR / "backup.conf"
@@ -91,10 +109,8 @@ try:
             needed = size.get("bytes")
             if not isinstance(needed, int) or needed <= 0 or size.get("sizeless", 0):
                 raise RuntimeError("The remote snapshot size could not be established")
-            free = shutil.disk_usage(temp).free
             reserve = max(64 * 1024 * 1024, needed // 10)
-            if needed + reserve > free:
-                raise RuntimeError(f"Insufficient space for file restore: {needed} bytes plus {reserve} bytes reserve required, {free} bytes free")
+            require_disk_space(temp, needed + reserve, "file restore")
             checked(f"rclone --config {config} copy --max-transfer {needed}B {shell_quote(remote)} {shell_quote(temp)}", "downloading the file snapshot")
             base = Path(temp)
             observed = {}
@@ -128,6 +144,7 @@ try:
         # a line that is not running cannot be verified, which is an error.
         line_services = {str(l.get("line")): str(l.get("service")) for l in job.get("lines") or []}
         images = {}
+        docker_root = None
 
         def image_for(entry):
             line = entry.get("line")
@@ -160,6 +177,13 @@ try:
             with gzip.open(dump, "rb") as f:
                 if sql_digest(f) != entry["sql_sha256"]:
                     raise RuntimeError("SQL snapshot checksum mismatch")
+                sql_bytes = f.tell()
+            if docker_root is None:
+                root_path = Path(checked("docker info --format '{{.DockerRootDir}}'", "locating Docker storage"))
+                if not root_path.is_absolute() or not root_path.is_dir():
+                    raise RuntimeError("Docker storage directory is unavailable on this host")
+                docker_root = root_path
+            check_database_restore_space(docker_root, backup_dir, sql_bytes)
             name = "wcp-drill-" + os.urandom(12).hex()
             password = os.urandom(24).hex()
             try:
@@ -190,7 +214,7 @@ try:
                             raise RuntimeError("Restored schema/data differs from the SQL snapshot")
                 result["databases_verified"].append(database)
             finally:
-                checked(f"docker rm -f {name}", "removing the throwaway database")
+                checked(f"docker rm -fv {name}", "removing the throwaway database")
     manifest["restore_verified"] = True
     marker.write_text(json.dumps(manifest))
     prefix = job.get("prefix", "backups").strip("/")

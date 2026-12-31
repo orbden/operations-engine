@@ -14,6 +14,12 @@ fn the_bruteforce_guard_path_rules_pass_their_python_tests() {
     run_python_tests("tests/agent_lib/test_bruteforce_paths.py");
 }
 
+#[cfg(unix)]
+#[test]
+fn the_database_restore_drill_checks_space_before_creating_a_container() {
+    run_python_tests("tests/agent_lib/test_restore_drill_space.py");
+}
+
 fn run_python_tests(test: &str) {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let output = match Command::new("python3")

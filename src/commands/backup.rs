@@ -79,6 +79,69 @@ pub fn run(command: BackupCommand) -> Result<Response, ResponseBuildError> {
             request_id,
             idempotency_key,
         } => delete(&request_file, &request_id, idempotency_key.as_deref()),
+        BackupCommand::VerifyLocal { request_file } => verify_local(&request_file),
+        BackupCommand::LockStatus => lock_status(),
+    }
+}
+
+fn lock_status() -> Result<Response, ResponseBuildError> {
+    #[cfg(target_os = "linux")]
+    {
+        use crate::backup_lock;
+        Response::success(backup_lock::OPERATION, backup_lock::status())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        Ok(Response::failure(
+            "backup.lockStatus",
+            ErrorCode::UnsupportedPlatform,
+            "backup.lockStatus requires a Linux host",
+        ))
+    }
+}
+
+fn verify_local(path: &std::path::Path) -> Result<Response, ResponseBuildError> {
+    const OPERATION: &str = "backup.verifyLocal";
+    let fail = |code, message: &str| Ok(Response::failure(OPERATION, code, message));
+    #[cfg(unix)]
+    {
+        use crate::{
+            backup_verify, commands::read_root_owned_content_file_bounded, filesystem::ManagedRoot,
+            site::TrustedRoot,
+        };
+        let Ok(json) = read_root_owned_content_file_bounded(path, 8192) else {
+            return fail(
+                ErrorCode::InvalidInput,
+                "request-file must be a root-owned regular file of at most 8 KiB",
+            );
+        };
+        let request = match backup_verify::Request::parse(&json) {
+            Ok(value) => value,
+            Err(message) => return fail(ErrorCode::InvalidInput, message),
+        };
+        let root = TrustedRoot::parse(BACKUP_ROOT).expect("fixed backup root is valid");
+        let root = match ManagedRoot::open(&root) {
+            Ok(value) => value,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return fail(ErrorCode::NotFound, "backup root does not exist");
+            }
+            Err(_) => return fail(ErrorCode::Internal, "backup root is unavailable"),
+        };
+        match backup_verify::execute(&root, &request) {
+            Ok(result) => Response::success(OPERATION, result),
+            Err(error) => {
+                let (code, message) = error.protocol();
+                fail(code, message)
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        fail(
+            ErrorCode::UnsupportedPlatform,
+            "backup.verifyLocal requires a Unix host",
+        )
     }
 }
 

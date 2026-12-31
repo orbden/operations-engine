@@ -141,6 +141,9 @@ pub const OPERATIONS: &[&str] = &[
     "operation.list",
     "operation.incomplete",
     "backup.delete",
+    "backup.verifyLocal",
+    #[cfg(target_os = "linux")]
+    "backup.lockStatus",
     "backup.discardPartial",
     "backup.recoverConfig",
     "backup.importRemote",

@@ -33,22 +33,23 @@ pub enum RequestError {
 impl Request {
     pub fn parse(json: &str, request_id: &str, key: Option<&str>) -> Result<Self, RequestError> {
         let plan: Plan = serde_json::from_str(json).map_err(|_| RequestError::InvalidJson)?;
-        let relative = plan
-            .file_path
-            .strip_prefix(&format!("{BACKUP_ROOT}/"))
-            .ok_or(RequestError::InvalidPath)?;
-        if !(relative.ends_with(".sql") || relative.ends_with(".sql.gz")) {
-            return Err(RequestError::InvalidPath);
-        }
         Ok(Self {
-            relative_path: SiteRelativePath::parse(relative)
-                .map_err(|_| RequestError::InvalidPath)?,
+            relative_path: parse_dump_path(&plan.file_path).ok_or(RequestError::InvalidPath)?,
             request_id: RequestId::parse(request_id).map_err(|_| RequestError::InvalidRequestId)?,
             idempotency_key: key
                 .map(IdempotencyKey::parse)
                 .transpose()
                 .map_err(|_| RequestError::InvalidIdempotencyKey)?,
         })
+    }
+}
+
+pub(crate) fn parse_dump_path(path: &str) -> Option<SiteRelativePath> {
+    let relative = path.strip_prefix(BACKUP_ROOT)?.strip_prefix('/')?;
+    if relative.ends_with(".sql") || relative.ends_with(".sql.gz") {
+        SiteRelativePath::parse(relative).ok()
+    } else {
+        None
     }
 }
 

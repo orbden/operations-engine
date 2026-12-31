@@ -10,8 +10,9 @@
 use super::{
     AGENTS_DIR, Agent, BANS_FILE, EVENTS_FILE, GUARD_NAME, INSTALL_OPERATION, InstallRequest,
     InstallResult, LIBRARY_FILE, MANIFEST_FILE, REMOVE_OPERATION, ROOT, RemoveRequest,
-    RemoveResult, UNBAN_OPERATION, UnbanRequest, UnbanResult, current_schedule, find, library,
-    manifest_entry, manifest_with, tab_too_large, unban_event, with_agent, without_ban,
+    RemoveResult, UNBAN_OPERATION, UnbanRequest, UnbanResult, cron_is_paused, current_schedule,
+    find, library, manifest_entry, manifest_with, tab_too_large, unban_event, with_agent,
+    without_ban,
 };
 use crate::clock::unix_now_secs;
 use crate::{
@@ -501,15 +502,21 @@ pub fn install(
         || {
             let agent = request.agent;
             let before = read_tab(ctx.crontab_program)?;
-            let schedule: Option<Schedule> = if agent.configurable_schedule {
+            let timer = ctx
+                .systemd
+                .as_ref()
+                .and_then(|sd| read_unit(sd, agent_systemd::timer_name(agent)));
+            let preserve_paused = request.schedule.is_none()
+                && timer.is_none()
+                && cron_is_paused(&before, agent.name);
+            let schedule: Option<Schedule> = if agent.configurable_schedule || preserve_paused {
                 request
                     .schedule
                     .clone()
                     .or_else(|| current_schedule(&before, agent.name))
                     .or_else(|| {
-                        let sd = ctx.systemd.as_ref()?;
-                        let timer = read_unit(sd, agent_systemd::timer_name(agent))?;
-                        agent_systemd::schedule_from_timer(&String::from_utf8_lossy(&timer))
+                        let timer = timer.as_deref()?;
+                        agent_systemd::schedule_from_timer(&String::from_utf8_lossy(timer))
                     })
             } else {
                 None
@@ -523,12 +530,13 @@ pub fn install(
             // cron's schedule has an exact OnCalendar equivalent; otherwise it
             // stays on cron.
             let units = match (agent.systemd_writable, ctx.systemd.as_ref(), &schedule) {
-                (Some(writable), Some(_), Some(schedule)) => agent_systemd::on_calendar(schedule)
-                    .map(|calendar| UnitsPlan {
+                (Some(writable), Some(_), Some(schedule)) if !preserve_paused => {
+                    agent_systemd::on_calendar(schedule).map(|calendar| UnitsPlan {
                         service: agent_systemd::service_unit(agent, writable),
                         timer: agent_systemd::timer_unit(agent, schedule, &calendar),
                         writable,
-                    }),
+                    })
+                }
                 _ => None,
             };
             let unit_drift = match (&units, ctx.systemd.as_ref()) {
@@ -540,11 +548,15 @@ pub fn install(
                 }
                 _ => false,
             };
-            let (content, replaced) = with_agent(
-                &before,
-                agent,
-                schedule.as_ref().filter(|_| units.is_none()),
-            );
+            let (content, replaced) = if preserve_paused {
+                (before.clone(), 0)
+            } else {
+                with_agent(
+                    &before,
+                    agent,
+                    schedule.as_ref().filter(|_| units.is_none()),
+                )
+            };
 
             let agents_dir = rel(AGENTS_DIR);
             let script_path = rel(&agent.relative_script_path());
@@ -1052,6 +1064,25 @@ mod tests {
     }
 
     #[test]
+    fn reinstall_preserves_paused_cron_until_a_schedule_is_requested() {
+        let tab = "MAILTO=x\n# 17 23 * * 2 bash 'legacy' # [wcp-agent] backup-restore-drill\n";
+        let host = host(Some(tab));
+        let agent = find("backup-restore-drill").unwrap();
+        let updated = install_agent(&host, agent, None, A, false).unwrap();
+        assert!(updated.changed);
+        assert_eq!(updated.schedule.as_deref(), Some("17 23 * * 2"));
+        assert_eq!(host.tab(), tab);
+        assert!(!install_agent(&host, agent, None, B, false).unwrap().changed);
+        let resumed = install_agent(&host, agent, Some("17 23 * * 2"), C, false).unwrap();
+        assert!(resumed.changed);
+        assert!(
+            host.tab()
+                .lines()
+                .any(|line| line.starts_with("17 23 * * 2 "))
+        );
+    }
+
+    #[test]
     fn an_unscheduled_agent_gets_files_but_no_cron_line() {
         let host = host(Some("1 1 * * * true # [wcp-agent] backup-agent\n"));
         let result = install(
@@ -1399,6 +1430,19 @@ mod tests {
         let again = install_agent(&host, sandboxed("0 5 * * *", &WRITABLE), None, B, true).unwrap();
         assert_eq!(again.schedule.as_deref(), Some("0 7 * * 1"));
         assert!(!again.changed);
+    }
+
+    #[test]
+    fn a_paused_cron_schedule_does_not_create_a_timer_during_upgrade() {
+        let tab = "#0 7 * * 1 bash 'legacy' # [wcp-agent] disk-report\n";
+        let host = host(Some(tab));
+        let agent = sandboxed("0 5 * * *", &WRITABLE);
+        let updated = install_agent(&host, agent, None, A, true).unwrap();
+        assert_eq!(updated.schedule.as_deref(), Some("0 7 * * 1"));
+        assert_eq!(updated.scheduler, "cron");
+        assert_eq!(host.tab(), tab);
+        assert!(host.unit("wcp-agent-disk-report.timer").is_none());
+        assert!(host.systemctl_calls().is_empty());
     }
 
     #[test]
