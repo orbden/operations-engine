@@ -403,6 +403,16 @@ pub fn current_schedule(tab: &str, name: &str) -> Option<Schedule> {
     Schedule::parse(&text).ok()
 }
 
+/// An existing cron schedule is paused when all of the agent's lines are comments.
+#[cfg(unix)]
+pub(crate) fn cron_is_paused(tab: &str, name: &str) -> bool {
+    let mut lines = tab.lines().filter(|line| is_agent_line(line, name));
+    let is_comment = |line: &str| line.trim_start().starts_with('#');
+    lines
+        .next()
+        .is_some_and(|first| is_comment(first) && lines.all(is_comment))
+}
+
 /// The environment every scheduled agent starts with. Cron's own environment
 /// is just `PATH=/usr/bin:/bin`, which has neither `/usr/local/bin/ops-engine`
 /// nor a `WCP_DIR`, so the helper commands (`ops-engine agent ...`) would not
