@@ -196,7 +196,7 @@ pub static AGENTS: [Agent; 7] = [
     },
     Agent {
         name: "backup-agent",
-        version: "1.4.0",
+        version: "1.5.0",
         default_schedule: None,
         configurable_schedule: false,
         script: include_str!("../resources/agents/backup-agent.sh"),

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # wcp-agent: backup-agent
-# wcp-agent-version: 1.4.0
+# wcp-agent-version: 1.5.0
 # wcp-agent-description: DB + file backups to S3/B2/R2 with Slack/Discord/webhook notifications
 
 set -euo pipefail
@@ -58,6 +58,7 @@ if args.job_id is not None:
 succeeded = 0
 failed = 0
 job_results = []
+recovery_point_id = uuid.uuid4().hex if args.job_id is None else None
 
 for job in jobs:
     if not job.get("enabled", True):
@@ -85,6 +86,8 @@ for job in jobs:
     remote_root = remote_dest + "/jobs/" + namespace
     remote_snapshot = remote_root + "/" + generation
     manifest = {"version": 2, "job_id": job_id, "job_type": job_type, "created": int(start_ts), "databases": [], "verified": True, "restore_verified": False}
+    if recovery_point_id is not None:
+        manifest["recovery_point_id"] = recovery_point_id
     try:
         os.makedirs(payload_dir)
         if job_type == "db":
@@ -301,6 +304,8 @@ for job in jobs:
         "size_bytes": size_bytes,
         "duration_s": int(time.time() - start_ts),
     }
+    if recovery_point_id is not None:
+        result["recovery_point_id"] = recovery_point_id
     if status == "ok":
         result["snapshot_id"] = generation
     if error_msg:
