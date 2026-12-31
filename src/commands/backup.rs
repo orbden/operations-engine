@@ -81,6 +81,67 @@ pub fn run(command: BackupCommand) -> Result<Response, ResponseBuildError> {
         } => delete(&request_file, &request_id, idempotency_key.as_deref()),
         BackupCommand::VerifyLocal { request_file } => verify_local(&request_file),
         BackupCommand::LockStatus => lock_status(),
+        BackupCommand::ProbeRemoteWrite {
+            request_file,
+            request_id,
+            idempotency_key,
+        } => probe_remote_write(&request_file, &request_id, idempotency_key.as_deref()),
+    }
+}
+
+fn probe_remote_write(
+    path: &std::path::Path,
+    id: &str,
+    key: Option<&str>,
+) -> Result<Response, ResponseBuildError> {
+    const OP: &str = "backup.probeRemoteWrite";
+    let fail = |code, message: &str| Ok(Response::failure(OP, code, message));
+    #[cfg(unix)]
+    {
+        use crate::{
+            backup_probe, commands::read_root_owned_content_file_bounded, config::EngineConfig,
+            filesystem::ManagedRoot,
+        };
+        let Ok(json) = read_root_owned_content_file_bounded(path, 8192) else {
+            return fail(
+                ErrorCode::InvalidInput,
+                "request-file must be a root-owned regular file of at most 8 KiB",
+            );
+        };
+        let request = match backup_probe::Request::parse(&json, id, key) {
+            Ok(request) => request,
+            Err(message) => return fail(ErrorCode::InvalidInput, message),
+        };
+        let Ok(config) = EngineConfig::load_root_owned(std::path::Path::new(CONFIG_PATH)) else {
+            return fail(
+                ErrorCode::Internal,
+                crate::commands::CONFIG_UNAVAILABLE_MESSAGE,
+            );
+        };
+        let Ok(state) = ManagedRoot::open(&config.state_root) else {
+            return fail(ErrorCode::Internal, "engine state root is unavailable");
+        };
+        let context = backup_probe::Context {
+            state: &state,
+            state_root: &config.state_root,
+            config: std::path::Path::new(backup_import_remote::RCLONE_CONFIG),
+            rclone: "rclone",
+        };
+        match backup_probe::execute(&context, &request, &CancellationToken::default()) {
+            Ok(result) => Response::success(OP, result),
+            Err(error) => {
+                let (code, message) = error.protocol();
+                fail(code, &message)
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (path, id, key);
+        fail(
+            ErrorCode::UnsupportedPlatform,
+            "backup.probeRemoteWrite requires a Unix host",
+        )
     }
 }
 

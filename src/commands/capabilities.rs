@@ -147,6 +147,8 @@ pub const OPERATIONS: &[&str] = &[
     "backup.discardPartial",
     "backup.recoverConfig",
     "backup.importRemote",
+    #[cfg(unix)]
+    "backup.probeRemoteWrite",
     "backup.installRclone",
     "backup.createDatabase",
     "backup.scheduleDatabase",

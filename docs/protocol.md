@@ -696,6 +696,27 @@ total is the remote size estimate. The byte counter comes from rclone's
 means there is no progress sample for the current lock holder. A completed
 drill reports its last known count as `downloaded_bytes` in the drill log.
 
+## `backup.probeRemoteWrite`
+
+`ops-engine backup probe-remote-write --request-file <file> --request-id <uuid>`
+accepts a root-owned JSON plan with `remoteName`, `bucket`, and `prefix` (empty
+for the bucket root). It uses the installed rclone configuration and checks
+the chosen directory before writing. S3 bucket creation is disabled for this
+probe. It checks that a randomly named `.orbden-probe-<uuid>` object is absent, uploads a small
+marker with immutable-copy mode, reads back its exact bytes, removes the
+matching object with `deletefile`, and checks that it is absent. Success returns
+`{verified: true, cleanedUp: true}`. Subprocess output stays private.
+
+The engine serializes probes for the same destination. It records a pending
+marker before writing remotely and retains it when cleanup cannot be verified.
+The scope records a digest of the destination instead of a remote path or
+credentials. An interrupted or unverified cleanup is visible in
+`operation.incomplete`. Resubmit the same destination with a new request ID
+and `cleanupProbeId` set to the original request ID. This is safe to retry.
+It cleans up only a matching marker, closes the interrupted request, and
+returns `{verified: false, cleanedUp: true}`. A differing object or an unavailable
+remote leaves the pending evidence for further recovery.
+
 ## `backup.createDatabase`
 
 `backup create-database` accepts a root-owned JSON request containing a

@@ -364,6 +364,15 @@ pub enum BackupCommand {
     },
     /// Read the shared backup and restore drill lock's current status.
     LockStatus,
+    /// Write, read and remove a temporary object on a configured backup remote.
+    ProbeRemoteWrite {
+        #[arg(long = "request-file")]
+        request_file: PathBuf,
+        #[arg(long = "request-id")]
+        request_id: String,
+        #[arg(long = "idempotency-key")]
+        idempotency_key: Option<String>,
+    },
 }
 
 impl BackupCommand {
@@ -383,6 +392,7 @@ impl BackupCommand {
             Self::Delete { .. } => "backup.delete",
             Self::VerifyLocal { .. } => "backup.verifyLocal",
             Self::LockStatus => "backup.lockStatus",
+            Self::ProbeRemoteWrite { .. } => "backup.probeRemoteWrite",
         }
     }
 }

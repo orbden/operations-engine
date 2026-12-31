@@ -81,6 +81,13 @@ fn capabilities_describe_only_implemented_operations() {
     if let Some(index) = lock_status {
         list.remove(index);
     }
+    let write_probe = list
+        .iter()
+        .position(|operation| operation == "backup.probeRemoteWrite");
+    assert_eq!(write_probe.is_some(), cfg!(unix));
+    if let Some(index) = write_probe {
+        list.remove(index);
+    }
     assert_eq!(
         operations,
         serde_json::json!([

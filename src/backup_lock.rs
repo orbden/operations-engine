@@ -388,6 +388,10 @@ mod tests {
                 restore_download: None,
             }
         );
+        // Explicit unlock also covers a concurrent fork that has inherited
+        // the descriptor and has not reached exec yet.
+        // SAFETY: the test still owns the open descriptor.
+        assert_eq!(unsafe { libc::flock(open.as_raw_fd(), libc::LOCK_UN) }, 0);
         drop(open);
         assert_eq!(
             inspect(&path, proc_root, agents),

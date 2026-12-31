@@ -43,46 +43,8 @@ pub struct Request {
 impl Request {
     pub fn parse(json: &str, id: &str, key: Option<&str>) -> Result<Self, &'static str> {
         let plan: Plan = serde_json::from_str(json).map_err(|_| "invalid request JSON")?;
-        let remote = &plan.remote_name;
-        let bucket = &plan.bucket;
-        if remote.is_empty()
-            || remote.len() > 64
-            || !remote
-                .bytes()
-                .next()
-                .is_some_and(|c| c.is_ascii_alphanumeric())
-            || !remote
-                .bytes()
-                .all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-')
-            || bucket.is_empty()
-            || bucket.len() > 63
-            || !bucket
-                .bytes()
-                .next()
-                .is_some_and(|c| c.is_ascii_alphanumeric())
-            || !bucket
-                .bytes()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-' | b'.'))
-        {
-            return Err("invalid remote or bucket");
-        }
-        fn safe_path(path: &str, allow_empty: bool) -> bool {
-            if allow_empty && path.is_empty() {
-                return true;
-            }
-            (allow_empty || !path.is_empty())
-                && !path.starts_with('/')
-                && !path.ends_with('/')
-                && path.len() <= 1024
-                && path.split('/').all(|part| {
-                    !part.is_empty()
-                        && part != "."
-                        && part != ".."
-                        && !part.contains('\\')
-                        && !part.chars().any(char::is_control)
-                })
-        }
-        if !safe_path(&plan.prefix, true) || !safe_path(&plan.filename, false) {
+        let directory = remote_directory(&plan.remote_name, &plan.bucket, &plan.prefix)?;
+        if !safe_remote_path(&plan.filename) {
             return Err("invalid remote path");
         }
         if plan.sha256.len() != 64 || !plan.sha256.bytes().all(|c| c.is_ascii_hexdigit()) {
@@ -94,22 +56,64 @@ impl Request {
             .next()
             .ok_or("invalid filename")?
             .to_owned();
-        let path = if plan.prefix.is_empty() {
-            format!("{remote}:{bucket}/{}", plan.filename)
-        } else {
-            format!("{remote}:{bucket}/{}/{}", plan.prefix, plan.filename)
-        };
         Ok(Self {
             request_id: RequestId::parse(id).map_err(|_| "invalid request ID")?,
             idempotency_key: key
                 .map(IdempotencyKey::parse)
                 .transpose()
                 .map_err(|_| "invalid idempotency key")?,
-            remote_path: path,
+            remote_path: format!("{directory}/{}", plan.filename),
             basename,
             digest: plan.sha256.to_ascii_lowercase(),
         })
     }
+}
+
+/// Validate a directory on an already configured rclone remote.
+pub(crate) fn remote_directory(
+    remote: &str,
+    bucket: &str,
+    prefix: &str,
+) -> Result<String, &'static str> {
+    if remote.is_empty()
+        || remote.len() > 64
+        || !remote
+            .bytes()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphanumeric())
+        || !remote
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-')
+        || bucket.is_empty()
+        || bucket.len() > 63
+        || !bucket
+            .bytes()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphanumeric())
+        || !bucket
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-' | b'.'))
+    {
+        return Err("invalid remote or bucket");
+    }
+    if prefix.is_empty() {
+        return Ok(format!("{remote}:{bucket}"));
+    }
+    if !safe_remote_path(prefix) {
+        return Err("invalid remote path");
+    }
+    Ok(format!("{remote}:{bucket}/{prefix}"))
+}
+
+fn safe_remote_path(path: &str) -> bool {
+    path.len() <= 1024
+        && path.split('/').all(|part| {
+            !part.is_empty()
+                && part != "."
+                && part != ".."
+                && !part.contains('\\')
+                && !part.chars().any(char::is_control)
+        })
 }
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
