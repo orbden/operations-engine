@@ -686,6 +686,8 @@ pub fn incomplete(
                                 Some("stack.recoverDeploy")
                             } else if crate::backup_recover::available(&record) {
                                 Some("backup.discardPartial")
+                            } else if record.operation == "backup.probeRemoteWrite" {
+                                Some("backup.probeRemoteWrite")
                             } else if crate::backup_deploy::recover::available(&dir, &record) {
                                 Some("backup.recoverConfig")
                             } else {

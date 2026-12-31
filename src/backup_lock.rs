@@ -1,13 +1,16 @@
 //! Read-only snapshot of the lock shared by the backup and restore drill agents.
 
 use std::{
-    fs::{File, symlink_metadata},
+    fs::{File, OpenOptions, symlink_metadata},
     io,
-    os::unix::{ffi::OsStrExt, fs::MetadataExt},
+    os::unix::{
+        ffi::OsStrExt,
+        fs::{MetadataExt, OpenOptionsExt},
+    },
     path::Path,
 };
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::{agent_config::ROOT, util::read_bounded};
 
@@ -37,6 +40,33 @@ pub struct Status {
     state: State,
     holders: Vec<Operation>,
     waiting: Vec<Operation>,
+    #[serde(rename = "restoreDownload", skip_serializing_if = "Option::is_none")]
+    restore_download: Option<DownloadProgress>,
+}
+
+#[derive(Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct DownloadProgress {
+    snapshot_id: String,
+    phase: DownloadPhase,
+    downloaded_bytes: u64,
+    total_bytes: u64,
+    updated_at_unix_secs: u64,
+}
+
+#[derive(Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+enum DownloadPhase {
+    Downloading,
+    Verifying,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProgressRecord {
+    pid: u32,
+    start_ticks: u64,
+    progress: DownloadProgress,
 }
 
 impl Status {
@@ -45,6 +75,7 @@ impl Status {
             state,
             holders: Vec::new(),
             waiting: Vec::new(),
+            restore_download: None,
         }
     }
 }
@@ -94,6 +125,12 @@ fn inspect(path: &Path, proc_root: &Path, agents: &Path) -> Status {
             .pid
             .and_then(|pid| identify_agent(proc_root, pid, agents))
             .unwrap_or(Operation::Unknown);
+        if !lock.waiting
+            && operation == Operation::RestoreDrill
+            && let (Some(pid), Some(directory)) = (lock.pid, path.parent())
+        {
+            result.restore_download = read_progress(directory, proc_root, pid);
+        }
         let group = if lock.waiting {
             &mut result.waiting
         } else {
@@ -170,6 +207,50 @@ fn process_file(proc_root: &Path, pid: u32, name: &str) -> Option<Vec<u8>> {
     read_bounded(File::open(path).ok()?, MAX_PROCESS_FILE_BYTES).ok()?
 }
 
+fn process_identity(proc_root: &Path, pid: u32) -> Option<(u32, u64)> {
+    let stat = process_file(proc_root, pid, "stat")?;
+    let stat = std::str::from_utf8(&stat).ok()?;
+    // The parent and start time are fields 4 and 22, after the name and state.
+    let mut fields = stat.rsplit_once(") ")?.1.split_ascii_whitespace();
+    let parent = fields.nth(1)?.parse().ok()?;
+    let start_ticks = fields.nth(17)?.parse().ok()?;
+    Some((parent, start_ticks))
+}
+
+fn read_progress(directory: &Path, proc_root: &Path, pid: u32) -> Option<DownloadProgress> {
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
+        .open(directory.join("restore-download.json"))
+        .ok()?;
+    let metadata = file.metadata().ok()?;
+    // SAFETY: geteuid reads the effective UID and takes no arguments.
+    if !metadata.is_file()
+        || metadata.uid() != unsafe { libc::geteuid() }
+        || metadata.mode() & 0o777 != 0o600
+    {
+        return None;
+    }
+    let bytes = read_bounded(file, 1024).ok()??;
+    let record: ProgressRecord = serde_json::from_slice(&bytes).ok()?;
+    if record.pid != pid || record.start_ticks != process_identity(proc_root, pid)?.1 {
+        return None;
+    }
+    let (timestamp, id) = record.progress.snapshot_id.split_once('-')?;
+    if timestamp.is_empty()
+        || timestamp.len() > 20
+        || !timestamp.bytes().all(|b| b.is_ascii_digit())
+        || id.len() != 32
+        || !id
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        || record.progress.total_bytes == 0
+    {
+        return None;
+    }
+    Some(record.progress)
+}
+
 fn identify_agent(proc_root: &Path, pid: u32, agents: &Path) -> Option<Operation> {
     // Both agents take the lock in their Python child, launched as
     // `python3 -` by the Bash script. Recognize only the bundled script paths.
@@ -179,17 +260,7 @@ fn identify_agent(proc_root: &Path, pid: u32, agents: &Path) -> Option<Operation
     if program.file_name()? != "python3" || args.next()? != b"-" {
         return None;
     }
-    let stat = process_file(proc_root, pid, "stat")?;
-    let stat = std::str::from_utf8(&stat).ok()?;
-    // The name is in parentheses and may itself contain spaces and ')'.
-    // The first field following it is the state, then comes the parent PID.
-    let parent = stat
-        .rsplit_once(") ")?
-        .1
-        .split_ascii_whitespace()
-        .nth(1)?
-        .parse()
-        .ok()?;
+    let (parent, _) = process_identity(proc_root, pid)?;
     let parent = process_file(proc_root, parent, "cmdline")?;
     let mut args = parent.strip_suffix(&[0])?.split(|byte| *byte == 0);
     let bash = Path::new(std::ffi::OsStr::from_bytes(args.next()?));
@@ -210,7 +281,11 @@ fn identify_agent(proc_root: &Path, pid: u32, agents: &Path) -> Option<Operation
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{fs, os::fd::AsRawFd, os::unix::fs::symlink};
+    use std::{
+        fs,
+        os::fd::AsRawFd,
+        os::unix::fs::{PermissionsExt, symlink},
+    };
 
     #[test]
     fn kernel_rows_distinguish_holders_and_waiters_on_the_same_inode() {
@@ -254,7 +329,11 @@ mod tests {
             b"/usr/bin/python3\0-\0--job-id\0example\0",
         )
         .unwrap();
-        fs::write(child.join("stat"), b"20 (python3 (child)) S 10 5 5").unwrap();
+        fs::write(
+            child.join("stat"),
+            format!("20 (python3 (child)) S 10 {}42", "0 ".repeat(17)),
+        )
+        .unwrap();
 
         for (command, expected) in [
             (
@@ -306,8 +385,13 @@ mod tests {
                 state: State::Held,
                 holders: vec![Operation::Unknown],
                 waiting: Vec::new(),
+                restore_download: None,
             }
         );
+        // Explicit unlock also covers a concurrent fork that has inherited
+        // the descriptor and has not reached exec yet.
+        // SAFETY: the test still owns the open descriptor.
+        assert_eq!(unsafe { libc::flock(open.as_raw_fd(), libc::LOCK_UN) }, 0);
         drop(open);
         assert_eq!(
             inspect(&path, proc_root, agents),
@@ -324,5 +408,23 @@ mod tests {
             inspect(&other_path, proc_root, agents),
             Status::empty(State::Unknown)
         );
+    }
+
+    #[test]
+    fn progress_is_bound_to_the_current_process_and_keeps_only_typed_fields() {
+        let fixture = tempfile::tempdir().unwrap();
+        let directory = fixture.path();
+        let process = directory.join("20");
+        fs::create_dir(&process).unwrap();
+        let stat = process.join("stat");
+        fs::write(&stat, format!("20 (python3) S 10 {}42", "0 ".repeat(17))).unwrap();
+        let sample = directory.join("restore-download.json");
+        fs::write(&sample, r#"{"pid":20,"start_ticks":42,"progress":{"snapshotId":"1-00000000000000000000000000000000","phase":"downloading","downloadedBytes":123,"totalBytes":456,"updatedAtUnixSecs":100}}"#).unwrap();
+        fs::set_permissions(&sample, fs::Permissions::from_mode(0o600)).unwrap();
+        let progress = read_progress(directory, directory, 20).unwrap();
+        assert_eq!(progress.downloaded_bytes, 123);
+        assert!(read_progress(directory, directory, 21).is_none());
+        fs::write(&stat, format!("20 (python3) S 10 {}43", "0 ".repeat(17))).unwrap();
+        assert!(read_progress(directory, directory, 20).is_none());
     }
 }

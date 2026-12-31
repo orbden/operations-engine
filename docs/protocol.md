@@ -688,6 +688,35 @@ Separate local dump, import, and other engine locks are outside this operation's
 scope. The operation returns no process arguments or IDs and creates no files.
 Check `capabilities` before calling it on an older engine or a non-Linux host.
 
+With the bundled restore drill 1.7.0 or newer, `restoreDownload` can accompany
+a live file restore drill. It contains `snapshotId`, `phase` (`downloading` or
+`verifying`), `downloadedBytes`, `totalBytes`, and `updatedAtUnixSecs`. The
+total is the remote size estimate. The byte counter comes from rclone's
+[transfer statistics](https://rclone.org/docs/#stats-duration). An absent field
+means there is no progress sample for the current lock holder. A completed
+drill reports its last known count as `downloaded_bytes` in the drill log.
+
+## `backup.probeRemoteWrite`
+
+`ops-engine backup probe-remote-write --request-file <file> --request-id <uuid>`
+accepts a root-owned JSON plan with `remoteName`, `bucket`, and `prefix` (empty
+for the bucket root). It uses the installed rclone configuration and checks
+the chosen directory before writing. S3 bucket creation is disabled for this
+probe. It checks that a randomly named `.orbden-probe-<uuid>` object is absent, uploads a small
+marker with immutable-copy mode, reads back its exact bytes, removes the
+matching object with `deletefile`, and checks that it is absent. Success returns
+`{verified: true, cleanedUp: true}`. Subprocess output stays private.
+
+The engine serializes probes for the same destination. It records a pending
+marker before writing remotely and retains it when cleanup cannot be verified.
+The scope records a digest of the destination instead of a remote path or
+credentials. An interrupted or unverified cleanup is visible in
+`operation.incomplete`. Resubmit the same destination with a new request ID
+and `cleanupProbeId` set to the original request ID. This is safe to retry.
+It cleans up only a matching marker, closes the interrupted request, and
+returns `{verified: false, cleanedUp: true}`. A differing object or an unavailable
+remote leaves the pending evidence for further recovery.
+
 ## `backup.createDatabase`
 
 `backup create-database` accepts a root-owned JSON request containing a
