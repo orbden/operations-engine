@@ -688,6 +688,14 @@ Separate local dump, import, and other engine locks are outside this operation's
 scope. The operation returns no process arguments or IDs and creates no files.
 Check `capabilities` before calling it on an older engine or a non-Linux host.
 
+With the bundled restore drill 1.7.0 or newer, `restoreDownload` can accompany
+a live file restore drill. It contains `snapshotId`, `phase` (`downloading` or
+`verifying`), `downloadedBytes`, `totalBytes`, and `updatedAtUnixSecs`. The
+total is the remote size estimate. The byte counter comes from rclone's
+[transfer statistics](https://rclone.org/docs/#stats-duration). An absent field
+means there is no progress sample for the current lock holder. A completed
+drill reports its last known count as `downloaded_bytes` in the drill log.
+
 ## `backup.createDatabase`
 
 `backup create-database` accepts a root-owned JSON request containing a

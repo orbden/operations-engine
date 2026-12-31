@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # wcp-agent: backup-restore-drill
-# wcp-agent-version: 1.6.0
+# wcp-agent-version: 1.7.0
 # wcp-agent-description: Verifies database restores and downloads file snapshots into an isolated temporary directory
 
 set -euo pipefail
@@ -10,7 +10,7 @@ export WCP_DIR
 trap 'ec=$?; mkdir -p "$WCP_DIR/agents"; echo "{\"ts\":$(date +%s),\"exit_code\":$ec}" > "$WCP_DIR/agents/backup-restore-drill.heartbeat"' EXIT
 
 python3 - << 'PYEOF'
-import fcntl, gzip, hashlib, json, os, re, shutil, sys, tempfile, time
+import fcntl, gzip, hashlib, json, os, re, shutil, subprocess, sys, tempfile, threading, time
 from pathlib import Path
 
 WCP_DIR = Path(os.environ.get("WCP_DIR", "/root/.wcp"))
@@ -24,6 +24,86 @@ try:
     fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
 except BlockingIOError:
     sys.exit("A backup or restore drill is already running")
+
+progress_file = backup_dir / "restore-download.json"
+progress_temp = progress_file.with_suffix(".tmp")
+
+
+def clear_download_progress():
+    for path in (progress_temp, progress_file):
+        try:
+            path.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+clear_download_progress()
+
+
+def publish_download_progress(progress, owner):
+    if owner is None:
+        return
+    try:
+        fd = os.open(progress_temp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(fd, "w") as stream:
+            os.fchmod(stream.fileno(), 0o600)
+            json.dump({"pid": os.getpid(), "start_ticks": owner, "progress": progress}, stream)
+        progress_temp.replace(progress_file)
+    except OSError:
+        # Progress is advisory. Let the restore and its final verification run.
+        clear_download_progress()
+
+
+def download_snapshot(config, remote, destination, needed, result):
+    try:
+        owner = int(Path("/proc/self/stat").read_text().rsplit(") ", 1)[1].split()[19])
+    except (OSError, ValueError, IndexError):
+        owner = None
+    progress = {"snapshotId": result["snapshot_id"], "phase": "downloading",
+                "downloadedBytes": 0, "totalBytes": needed, "updatedAtUnixSecs": int(time.time())}
+    publish_download_progress(progress, owner)
+    argv = ["rclone", "--config", str(config), "copy", "--max-transfer", f"{needed}B",
+            "--use-json-log", "--stats", "1s", "--stats-log-level", "NOTICE", "--", remote, destination]
+    with subprocess.Popen(argv, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE) as process:
+        expired = threading.Event()
+
+        def terminate_download():
+            expired.set()
+            process.kill()
+
+        timer = threading.Timer(1800, terminate_download)
+        timer.daemon = True
+        timer.start()
+        try:
+            oversized = False
+            while line := process.stderr.readline(65537):
+                if not line.endswith(b"\n"):
+                    oversized = True
+                    continue
+                if oversized:
+                    oversized = False
+                    continue
+                try:
+                    stats = json.loads(line).get("stats")
+                    downloaded = stats.get("bytes") if isinstance(stats, dict) else None
+                except (ValueError, AttributeError):
+                    continue
+                if type(downloaded) is not int or not progress["downloadedBytes"] <= downloaded <= (1 << 64) - 1:
+                    continue
+                progress.update(downloadedBytes=downloaded, updatedAtUnixSecs=int(time.time()))
+                result["downloaded_bytes"] = downloaded
+                publish_download_progress(progress, owner)
+            code = process.wait()
+        finally:
+            timer.cancel()
+            if process.poll() is None:
+                process.kill()
+    if expired.is_set():
+        raise RuntimeError("The file snapshot download timed out")
+    if code:
+        raise RuntimeError(f"Restore verification failed while downloading the file snapshot (exit {code})")
+    progress.update(phase="verifying", updatedAtUnixSecs=int(time.time()))
+    publish_download_progress(progress, owner)
 
 
 def checked(command, step):
@@ -111,7 +191,7 @@ try:
                 raise RuntimeError("The remote snapshot size could not be established")
             reserve = max(64 * 1024 * 1024, needed // 10)
             require_disk_space(temp, needed + reserve, "file restore")
-            checked(f"rclone --config {config} copy --max-transfer {needed}B {shell_quote(remote)} {shell_quote(temp)}", "downloading the file snapshot")
+            download_snapshot(WCP_DIR / "rclone.conf", remote, temp, needed, result)
             base = Path(temp)
             observed = {}
             for path in base.rglob("*"):
@@ -225,6 +305,8 @@ try:
     result["status"] = "ok"
 except Exception as e:
     result["error"] = str(e)
+finally:
+    clear_download_progress()
 result["duration_s"] = int(time.time() - start)
 log_entry(str(WCP_DIR / "logs/restore-drill.log"), result)
 _notify_args = dict(is_failure=result["status"] != "ok", is_success=result["status"] == "ok",
