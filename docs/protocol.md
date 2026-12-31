@@ -669,6 +669,25 @@ transaction records, and makes no claim that the dump can be restored.
 Clients should check the operation in `capabilities` and keep archive
 integrity separate from restore-drill results.
 
+## `backup.lockStatus`
+
+`ops-engine backup lock-status` reports a Linux host's shared remote-backup
+and restore-drill lock at `/root/.wcp/backups/.lock`. It matches the lock file
+by device and inode in [the kernel lock table](https://man7.org/linux/man-pages/man5/proc_locks.5.html)
+without acquiring it. The result is `{state, holders, waiting}`.
+
+- `state` is `free`, `held`, or `unknown`. An inaccessible table, an unsafe
+  lock file, or a changing observation returns `unknown` with empty lists.
+- `holders` and `waiting` list the distinct operation types visible to the
+  kernel. The values are `remoteBackup`, `restoreDrill`, and `unknown` for
+  an unrecognized process. An open descriptor alone is insufficient.
+
+The bundled agents try this lock without blocking. A refused attempt therefore
+does not join a queue. The lists only describe the sampled lock at that moment.
+Separate local dump, import, and other engine locks are outside this operation's
+scope. The operation returns no process arguments or IDs and creates no files.
+Check `capabilities` before calling it on an older engine or a non-Linux host.
+
 ## `backup.createDatabase`
 
 `backup create-database` accepts a root-owned JSON request containing a

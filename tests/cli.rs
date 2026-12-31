@@ -53,11 +53,36 @@ fn backup_verify_local_reports_a_protocol_failure_for_a_missing_request() {
 }
 
 #[test]
+#[cfg(target_os = "linux")]
+fn backup_lock_status_returns_a_read_only_observation() {
+    let response = run_json(&["backup", "lock-status"]);
+    assert_eq!(response["operation"], "backup.lockStatus");
+    let result = &response["result"];
+    assert!(matches!(
+        result["state"].as_str(),
+        Some("free" | "held" | "unknown")
+    ));
+    assert!(result["holders"].is_array());
+    assert!(result["waiting"].is_array());
+}
+
+#[test]
 fn capabilities_describe_only_implemented_operations() {
     let response = run_json(&["capabilities"]);
 
+    let mut operations = response["result"]["operations"].clone();
+    let list = operations
+        .as_array_mut()
+        .expect("operations should be an array");
+    let lock_status = list
+        .iter()
+        .position(|operation| operation == "backup.lockStatus");
+    assert_eq!(lock_status.is_some(), cfg!(target_os = "linux"));
+    if let Some(index) = lock_status {
+        list.remove(index);
+    }
     assert_eq!(
-        response["result"]["operations"],
+        operations,
         serde_json::json!([
             "version",
             "capabilities",

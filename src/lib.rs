@@ -23,6 +23,8 @@ pub mod backup_deploy;
 pub mod backup_import_remote;
 #[cfg(unix)]
 pub mod backup_install_rclone;
+#[cfg(target_os = "linux")]
+pub mod backup_lock;
 pub mod backup_recover;
 pub mod backup_schedule;
 pub mod backup_trigger;

@@ -80,6 +80,23 @@ pub fn run(command: BackupCommand) -> Result<Response, ResponseBuildError> {
             idempotency_key,
         } => delete(&request_file, &request_id, idempotency_key.as_deref()),
         BackupCommand::VerifyLocal { request_file } => verify_local(&request_file),
+        BackupCommand::LockStatus => lock_status(),
+    }
+}
+
+fn lock_status() -> Result<Response, ResponseBuildError> {
+    #[cfg(target_os = "linux")]
+    {
+        use crate::backup_lock;
+        Response::success(backup_lock::OPERATION, backup_lock::status())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        Ok(Response::failure(
+            "backup.lockStatus",
+            ErrorCode::UnsupportedPlatform,
+            "backup.lockStatus requires a Linux host",
+        ))
     }
 }
 
