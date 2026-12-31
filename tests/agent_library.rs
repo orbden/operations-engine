@@ -20,6 +20,12 @@ fn the_database_restore_drill_checks_space_before_creating_a_container() {
     run_python_tests("tests/agent_lib/test_restore_drill_space.py");
 }
 
+#[cfg(unix)]
+#[test]
+fn the_resource_alert_checks_published_backup_age_with_a_cooldown() {
+    run_python_tests("tests/agent_lib/test_backup_age_alert.py");
+}
+
 fn run_python_tests(test: &str) {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let output = match Command::new("python3")

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # wcp-agent: resource-alert
-# wcp-agent-version: 1.4.0
+# wcp-agent-version: 1.5.0
 # wcp-agent-description: CPU/RAM/Disk threshold monitor - writes alerts to /root/.wcp/resource-alerts.jsonl
 
 set -euo pipefail
@@ -14,7 +14,7 @@ PROC_MEMINFO="${PROC_MEMINFO:-/proc/meminfo}"
 export PROC_STAT PROC_MEMINFO
 
 python3 - << 'PYEOF'
-import datetime, json, os, re, subprocess, sys, time
+import datetime, fcntl, hashlib, json, os, re, shlex, stat, subprocess, sys, time
 
 WCP_DIR      = os.environ.get("WCP_DIR", "/root/.wcp")
 PROC_STAT    = os.environ["PROC_STAT"]
@@ -31,6 +31,7 @@ MAX_SENDS_PER_HOUR = 6
 SERVER_SENT_METRICS = ("disk", "ram", "backup_missed")
 HEARTBEAT_FILE = os.path.join(WCP_DIR, "agents", "backup-agent.heartbeat")
 BACKUP_CONF = os.path.join(WCP_DIR, "backup.conf")
+BACKUP_DIR = os.path.join(WCP_DIR, "backups")
 BACKUP_SCRIPT = "agents/backup-agent.sh"
 BACKUP_COOLDOWN_SEC = 86400
 MAX_LINES    = 10000
@@ -38,7 +39,18 @@ MAX_LINES    = 10000
 sys.path.insert(0, os.path.join(WCP_DIR, "agents"))
 from wcp_agent_lib import make_logger, notify as _notify, notify_channels as _notify_channels, read_agent_conf, channels_from_conf, read_json, run, write_json
 
-os.makedirs(WCP_DIR, exist_ok=True)
+os.makedirs(os.path.join(WCP_DIR, "agents"), exist_ok=True)
+if os.environ.get("WCP_LOCK_HELD") != "resource-alert":
+    # Share the lock used by ops-engine agent run before opening the state.
+    lock_path = os.path.join(WCP_DIR, "agents", "resource-alert.lock")
+    lock_fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    lock = os.fdopen(lock_fd, "rb")
+    if not stat.S_ISREG(os.fstat(lock.fileno()).st_mode):
+        sys.exit("Resource alert lock is unavailable")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        sys.exit(0)
 open(LOG_FILE, "a").close()
 log_entry = make_logger(LOG_FILE, MAX_LINES)
 
@@ -57,6 +69,13 @@ last_ram = int(state.get("last_ram", 0))
 last_disk = int(state.get("last_disk", 0))
 last_backup_missed = int(state.get("last_backup_missed", 0))
 sends = [int(t) for t in state.get("sends", []) if now - int(t) < 3600]
+
+
+def persist_state():
+    temporary = STATE_FILE + ".tmp"
+    write_json(temporary, {"last_cpu": last_cpu, "last_ram": last_ram, "last_disk": last_disk,
+                           "last_backup_missed": last_backup_missed, "sends": sends})
+    os.replace(temporary, STATE_FILE)
 
 
 def webhook_url():
@@ -84,19 +103,25 @@ def send_webhook(url, payload):
         return "failed"
 
 
-def emit(metric, value, threshold, mount=None):
+def emit(metric, value, threshold, mount=None, stale_job_id=None):
     entry = {"metric": metric, "value": value, "threshold": threshold, "ts": now}
     if mount is not None:
         entry["mount"] = mount
+    if stale_job_id is not None:
+        entry.update(reason="stale_archive", job_id=stale_job_id)
     url = webhook_url() if metric in SERVER_SENT_METRICS else ""
     if url:
         if len(sends) >= MAX_SENDS_PER_HOUR:
             result = "suppressed"
         else:
             event_type = "backup:missed" if metric == "backup_missed" else "resource:" + metric
+            sends.append(now)
+            # Reserve the backup cooldown and the hourly slot before delivery.
+            # An interruption after the webhook accepted it must not resend it.
+            if metric == "backup_missed":
+                persist_state()
             result = send_webhook(url, {"event": "resource_alert", "event_type": event_type,
                                         "source": "server", **entry})
-            sends.append(now)
         entry["delivery"] = {"webhook": result}
     log_entry(entry)
     if metric == "backup_missed":
@@ -235,13 +260,36 @@ def cron_max_gap(schedule):
     return gap * 60 if last is not None and gap > 0 else None
 
 
-def backup_allowed_seconds():
-    """How long the backup agent may stay silent: the loosest of its crontab lines plus a grace period.
-    None when there is no line or one cannot be read (unknown, never a guess)."""
+def schedule_job(command):
+    """Return None for a global run, a job ID for a targeted run, or False for an unknown command."""
+    try:
+        args = shlex.split(command, comments=True)
+    except ValueError:
+        return False
+    while args and re.match(r"[A-Za-z_][A-Za-z0-9_]*=", args[0]):
+        args.pop(0)
+    if args and os.path.basename(args[0]) == "bash":
+        args.pop(0)
+    if not args or args[0] not in (
+        BACKUP_SCRIPT, os.path.join(WCP_DIR, BACKUP_SCRIPT), "/root/.wcp/" + BACKUP_SCRIPT
+    ):
+        return False
+    options = args[1:]
+    if not options:
+        return None
+    if len(options) == 2 and options[0] == "--job-id" and re.fullmatch(r"[1-9][0-9]{0,18}", options[1]):
+        return options[1]
+    return False
+
+
+def backup_schedule_windows():
+    """Grace-adjusted durations for the agent, global runs, and individual jobs."""
     r = run("crontab -l", timeout=30)
     if r.returncode != 0:
-        return None
+        return None, None, {}
     gaps = []
+    global_gaps = []
+    jobs = {}
     for line in r.stdout.splitlines():
         if line.lstrip().startswith("#") or BACKUP_SCRIPT not in line:
             continue
@@ -249,9 +297,68 @@ def backup_allowed_seconds():
         n = 1 if words and words[0].startswith("@") else 5
         gap = cron_max_gap(" ".join(words[:n]))
         if gap is None:
+            return None, None, {}
+        allowed = gap + max(gap // 2, 3600)
+        gaps.append(allowed)
+        fields = line.split(maxsplit=n)
+        job = schedule_job(fields[n]) if len(fields) > n else False
+        if job is None:
+            global_gaps.append(allowed)
+        elif job is not False:
+            jobs[job] = max(allowed, jobs.get(job, 0))
+    return max(gaps, default=None), max(global_gaps, default=None), jobs
+
+
+def latest_published_snapshot(job_id):
+    # The backup agent renames .partial to the generation only after publishing
+    # its manifest remotely. A restore drill may rewrite the marker, so use the
+    # generation timestamp rather than the manifest's mtime.
+    directory = os.path.join(BACKUP_DIR, hashlib.sha256(job_id.encode()).hexdigest())
+    try:
+        if os.path.islink(directory):
             return None
-        gaps.append(gap)
-    return max(gaps) + max(max(gaps) // 2, 3600) if gaps else None
+        latest = None
+        with os.scandir(directory) as entries:
+            for entry in entries:
+                token = re.fullmatch(r"([0-9]{1,20})-[0-9a-f]{32}", entry.name)
+                if token and entry.is_dir(follow_symlinks=False):
+                    generation_time = int(token.group(1)) // 1_000_000_000
+                    if latest is None or generation_time > latest[0]:
+                        latest = (generation_time, entry.path)
+        if latest and 0 < latest[0] <= now:
+            marker = os.lstat(os.path.join(latest[1], "manifest.json"))
+            if stat.S_ISREG(marker.st_mode) and marker.st_size > 0:
+                return latest[0]
+    except OSError:
+        pass
+    return None
+
+
+def stale_backup(global_window, job_windows):
+    """Return the most overdue enabled job with a known schedule and published snapshot."""
+    if global_window is None and not job_windows:
+        return None
+    config = read_json(BACKUP_CONF, {})
+    jobs = config.get("jobs") if isinstance(config, dict) else None
+    if not isinstance(jobs, list):
+        return None
+    stale = None
+    for job in jobs:
+        if (not isinstance(job, dict) or not job.get("enabled", True)
+                or job.get("job_type", "db") not in ("db", "files")):
+            continue
+        job_id = str(job.get("id", ""))
+        if not re.fullmatch(r"[1-9][0-9]{0,18}", job_id):
+            continue
+        allowed = max(global_window or 0, job_windows.get(job_id, 0))
+        if not allowed:
+            continue
+        latest = latest_published_snapshot(job_id)
+        if latest is not None:
+            age = now - latest
+            if age > allowed and (stale is None or age - allowed > stale[1] - stale[2]):
+                stale = (job_id, age, allowed)
+    return stale
 
 
 def backup_last_run():
@@ -270,13 +377,17 @@ def backup_last_run():
 
 
 if webhook_url() and now - last_backup_missed >= max(cooldown_sec, BACKUP_COOLDOWN_SEC):
-    allowed, last_run = backup_allowed_seconds(), backup_last_run()
+    allowed, global_window, job_windows = backup_schedule_windows()
+    last_run = backup_last_run()
     if allowed is not None and last_run is not None and now - last_run > allowed:
-        emit("backup_missed", (now - last_run) // 3600, allowed // 3600)
         last_backup_missed = now
+        emit("backup_missed", (now - last_run) // 3600, allowed // 3600)
+    elif stale := stale_backup(global_window, job_windows):
+        job_id, age, allowed = stale
+        last_backup_missed = now
+        emit("backup_missed", age // 3600, allowed // 3600, stale_job_id=job_id)
 
 # ── Persist updated state ────────────────────────────────────────────────────
 
-write_json(STATE_FILE, {"last_cpu": last_cpu, "last_ram": last_ram, "last_disk": last_disk,
-                       "last_backup_missed": last_backup_missed, "sends": sends})
+persist_state()
 PYEOF
