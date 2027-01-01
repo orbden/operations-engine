@@ -261,6 +261,9 @@ fn download(
         max_stdout_bytes: 16 * 1024,
         max_stderr_bytes: 16 * 1024,
     };
+    let cleanup = || {
+        let _ = remove_import_partials(ctx.import_root, req.request_id);
+    };
     #[cfg(target_os = "linux")]
     let output = {
         use std::os::fd::AsFd;
@@ -274,12 +277,12 @@ fn download(
     let output = match output {
         Ok(value) => value,
         Err(error) => {
-            let _ = fs::remove_file(&partial);
+            cleanup();
             return Err(Error::Run(error));
         }
     };
     if let Some(code) = process::error_code(&output.termination) {
-        let _ = fs::remove_file(&partial);
+        cleanup();
         return Err(Error::Rejected(code));
     }
     let verified = (|| -> Result<String, Error> {
@@ -304,18 +307,46 @@ fn download(
     let actual = match verified {
         Ok(value) => value,
         Err(error) => {
-            let _ = fs::remove_file(&partial);
+            cleanup();
             return Err(error);
         }
     };
     fs::rename(&partial, &destination).map_err(|error| {
-        let _ = fs::remove_file(&partial);
+        cleanup();
         Error::Io(error)
     })?;
     Ok(ImportResult {
         file_path: destination.to_string_lossy().into_owned(),
         sha256: actual,
     })
+}
+
+/// A pending import can have both the Engine's staging path and a temporary
+/// file created by rclone. Both are plain files named for this request.
+pub(crate) fn remove_import_partials(import_root: &Path, id: RequestId) -> std::io::Result<u32> {
+    let prefix = format!("{id}_");
+    let entries = match fs::read_dir(import_root) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(error) => return Err(error),
+    };
+    let mut removed = 0;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        if !(name.starts_with(&prefix) && name.ends_with(".partial")) {
+            continue;
+        }
+        let path = entry.path();
+        if path
+            .symlink_metadata()
+            .is_ok_and(|metadata| metadata.is_file())
+        {
+            fs::remove_file(&path)?;
+            removed += 1;
+        }
+    }
+    Ok(removed)
 }
 
 fn replay(scope: &ManagedRoot, id: RequestId) -> Result<ImportResult, Error> {
@@ -411,6 +442,35 @@ mod tests {
         );
         let second = execute(&context, &req, &CancellationToken::default()).unwrap();
         assert_eq!(first.file_path, second.file_path);
+    }
+
+    #[test]
+    fn a_failed_downloader_cleans_its_transfer_temporary_files() {
+        let (dir, state, imports, rclone) =
+            fixture("#!/bin/sh\nprintf interrupted > \"$5.transfer.partial\"\nkill -KILL \"$$\"\n");
+        fs::create_dir(&imports).unwrap();
+        let unrelated = imports.join("another-request.sql.partial");
+        fs::write(&unrelated, "keep").unwrap();
+        let context = Context {
+            engine_state: &state,
+            import_root: &imports,
+            rclone_config: dir.path(),
+            rclone_program: rclone.to_str().unwrap(),
+        };
+        let req = request(sha256_hex(b"complete"));
+        let result = execute(&context, &req, &CancellationToken::default());
+        assert!(matches!(
+            result,
+            Err(Error::Rejected(ErrorCode::SubprocessFailed))
+        ));
+        assert_eq!(fs::read(&unrelated).unwrap(), b"keep");
+        assert_eq!(fs::read_dir(&imports).unwrap().count(), 1);
+        assert_eq!(
+            execute(&context, &req, &CancellationToken::default())
+                .unwrap_err()
+                .protocol(),
+            result.unwrap_err().protocol(),
+        );
     }
 
     #[test]
