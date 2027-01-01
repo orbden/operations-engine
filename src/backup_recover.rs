@@ -227,7 +227,10 @@ pub fn execute(ctx: &Context<'_>, req: &Request) -> Result<DiscardResult, Error>
         Target::Database(database) => {
             remove_dump_partials(ctx.backup_root, database, req.interrupted)?
         }
-        Target::Import => remove_import_partials(ctx.import_root, req.interrupted)?,
+        Target::Import => {
+            backup_import_remote::remove_import_partials(ctx.import_root, req.interrupted)
+                .map_err(Error::Io)?
+        }
         // No partial output of their own; see the module documentation.
         Target::Trigger | Target::Delete(_) => 0,
     };
@@ -306,33 +309,6 @@ fn remove_dump_partials(
             .is_ok_and(|metadata| metadata.is_file())
         {
             backup_root.remove_file(&path).map_err(Error::Io)?;
-            removed += 1;
-        }
-    }
-    Ok(removed)
-}
-
-/// `<request id>_<name>.partial` in the imports directory.
-fn remove_import_partials(import_root: &Path, id: RequestId) -> Result<u32, Error> {
-    let prefix = format!("{id}_");
-    let entries = match std::fs::read_dir(import_root) {
-        Ok(entries) => entries,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(0),
-        Err(error) => return Err(Error::Io(error)),
-    };
-    let mut removed = 0;
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        let Some(name) = name.to_str() else { continue };
-        if !(name.starts_with(&prefix) && name.ends_with(".partial")) {
-            continue;
-        }
-        let path = entry.path();
-        if path
-            .symlink_metadata()
-            .is_ok_and(|metadata| metadata.is_file())
-        {
-            std::fs::remove_file(&path).map_err(Error::Io)?;
             removed += 1;
         }
     }

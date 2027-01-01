@@ -2133,6 +2133,8 @@ On Linux, the rclone process for `backup.importRemote` is killed when its
 Engine launcher dies and retains the import lock until it exits. Discarding
 while that lock is still held returns `CONFLICT` and can be retried. Once
 discard completes, that downloader cannot create another partial file.
+When a download fails under a running Engine, the Engine also attempts to
+remove rclone's own temporary files for that request before recording failure.
 
 A trigger or a deletion has no partial output (the agent has its own lock and
 cleanup; a deletion removes one file in one step), so for those nothing is
