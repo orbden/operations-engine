@@ -43,13 +43,15 @@ use crate::{
     site::{SiteRelativePath, TrustedRoot},
     tar_extract::{self, Limits},
     transaction::{IdempotencyKey, RequestId, resource_lock},
-    util::sha256_reader,
+    util::{read_bounded, sha256_reader},
 };
 
 pub const OPERATION: &str = "site.importArchive";
 
 const SCOPE: &str = "site-archive-import";
 const ARTIFACT_KIND: &str = "site.tar.gz";
+const WORDPRESS_CONFIG: &str = "wp-config.php";
+const MAX_WORDPRESS_CONFIG_BYTES: u64 = 1024 * 1024;
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -58,6 +60,8 @@ struct Plan {
     dest_root: String,
     dest_uid: u32,
     dest_gid: u32,
+    #[serde(default)]
+    preserve_wordpress_config: bool,
 }
 
 pub struct Request {
@@ -65,6 +69,7 @@ pub struct Request {
     dest_root: PathBuf,
     dest_uid: u32,
     dest_gid: u32,
+    preserve_wordpress_config: bool,
     pub request_id: RequestId,
     pub idempotency_key: Option<IdempotencyKey>,
 }
@@ -92,6 +97,7 @@ impl Request {
             manifest,
             dest_uid: plan.dest_uid,
             dest_gid: plan.dest_gid,
+            preserve_wordpress_config: plan.preserve_wordpress_config,
             request_id,
             idempotency_key,
         })
@@ -112,6 +118,9 @@ pub struct ImportResult {
     pub content_bytes: u64,
     /// Whether the snapshot of an earlier import of this root was removed.
     pub previous_snapshot_removed: bool,
+    /// Old transactions predate the optional preservation step.
+    #[serde(default)]
+    pub preserved_wordpress_config: bool,
     pub completed_at_unix_secs: u64,
 }
 
@@ -185,6 +194,9 @@ pub fn execute(ctx: &Context<'_>, req: &Request) -> Result<ImportResult, Error> 
     }
     match result {
         Err(Error::PostCommit(_)) => Err(Error::RecoveryRequired),
+        Ok(value) if value.preserved_wordpress_config != req.preserve_wordpress_config => {
+            Err(Error::ArchiveOptionsConflict)
+        }
         result => result,
     }
 }
@@ -318,6 +330,10 @@ fn import_with_recovery(
         if !current.is_dir() || current.dev() != existing.dev() || current.ino() != existing.ino() {
             return Err(Error::UnsafeTarget);
         }
+        if req.preserve_wordpress_config {
+            let current = content.open_managed_dir(relative).map_err(Error::Io)?;
+            preserve_wordpress_config(&current, &dest, req.dest_uid, req.dest_gid)?;
+        }
         content.rename(relative, &saved).map_err(Error::Io)?;
         moved = true;
         crate::failpoint::hit("import.after-move");
@@ -350,8 +366,41 @@ fn import_with_recovery(
         symlinks: summary.symlinks,
         content_bytes: summary.file_bytes,
         previous_snapshot_removed,
+        preserved_wordpress_config: req.preserve_wordpress_config,
         completed_at_unix_secs: unix_now_secs(),
     })
+}
+
+fn preserve_wordpress_config(
+    current: &ManagedRoot,
+    staged: &ManagedRoot,
+    uid: u32,
+    gid: u32,
+) -> Result<(), Error> {
+    for root in [current, staged] {
+        let includes = rel("wp-includes");
+        if !root
+            .symlink_metadata(&includes)
+            .is_ok_and(|meta| meta.is_dir())
+        {
+            return Err(Error::WordpressConfigUnavailable);
+        }
+        root.open_managed_dir(&includes)
+            .and_then(|dir| dir.open_regular_read(&rel("version.php")))
+            .map_err(|_| Error::WordpressConfigUnavailable)?;
+    }
+    let path = rel(WORDPRESS_CONFIG);
+    let original = current
+        .open_regular_read(&path)
+        .map_err(|_| Error::WordpressConfigUnavailable)?;
+    let contents = read_bounded(original, MAX_WORDPRESS_CONFIG_BYTES)
+        .map_err(|_| Error::WordpressConfigUnavailable)?
+        .filter(|contents| !contents.is_empty())
+        .ok_or(Error::WordpressConfigUnavailable)?;
+    staged
+        .write_atomic_private(&path, &contents)
+        .map_err(Error::Io)?;
+    staged.chown(&path, uid, gid).map_err(Error::Io)
 }
 
 fn record_rel(root: &Path) -> SiteRelativePath {
@@ -514,11 +563,22 @@ mod tests {
         }
 
         fn request(&self, manifest: &Manifest, id: &str, key: Option<&str>) -> Request {
+            self.request_with_preservation(manifest, id, key, false)
+        }
+
+        fn request_with_preservation(
+            &self,
+            manifest: &Manifest,
+            id: &str,
+            key: Option<&str>,
+            preserve: bool,
+        ) -> Request {
             let plan = serde_json::json!({
                 "manifest": manifest,
                 "destRoot": self.site(),
                 "destUid": self.uid,
                 "destGid": self.gid,
+                "preserveWordpressConfig": preserve,
             });
             Request::parse(&plan.to_string(), id, key).unwrap()
         }
@@ -687,6 +747,79 @@ mod tests {
             assert_eq!(fx.snapshot(ID).exists(), committed);
             assert!(!fx.snapshot(ID).join("staged").exists());
         }
+    }
+
+    #[test]
+    fn wordpress_import_keeps_the_live_config_and_rejects_a_changed_replay_option() {
+        let fx = Fixture::new();
+        fx.existing_site();
+        let version = |root: &Path| {
+            fs::create_dir(root.join("wp-includes")).unwrap();
+            fs::write(root.join("wp-includes/version.php"), "<?php // version").unwrap();
+        };
+        version(&fx.site());
+        fs::write(
+            fx.site().join(WORDPRESS_CONFIG),
+            b"<?php // destination settings",
+        )
+        .unwrap();
+        let manifest = fx.stage(ID, |root| {
+            version(root);
+            fs::write(root.join(WORDPRESS_CONFIG), b"<?php // source settings").unwrap();
+        });
+        let request = fx.request_with_preservation(&manifest, ID, Some("wp-config"), true);
+        let result = execute(&fx.ctx(), &request).unwrap();
+        assert!(result.preserved_wordpress_config);
+        assert_eq!(
+            fx.read(WORDPRESS_CONFIG).as_deref(),
+            Some("<?php // destination settings")
+        );
+        assert_eq!(
+            fs::metadata(fx.site().join(WORDPRESS_CONFIG))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+        assert_eq!(fx.read("index.php").as_deref(), Some("<?php echo 'new';"));
+        assert!(
+            execute(&fx.ctx(), &request)
+                .unwrap()
+                .preserved_wordpress_config
+        );
+        assert!(matches!(
+            execute(&fx.ctx(), &fx.request(&manifest, ID, Some("wp-config"))),
+            Err(Error::ArchiveOptionsConflict)
+        ));
+    }
+
+    #[test]
+    fn wordpress_import_refuses_a_linked_live_config_before_publication() {
+        let fx = Fixture::new();
+        fx.existing_site();
+        let version = |root: &Path| {
+            fs::create_dir(root.join("wp-includes")).unwrap();
+            fs::write(root.join("wp-includes/version.php"), "<?php // version").unwrap();
+        };
+        version(&fx.site());
+        let external = fx.base.join("outside-config.php");
+        fs::write(&external, b"leave alone").unwrap();
+        symlink(&external, fx.site().join(WORDPRESS_CONFIG)).unwrap();
+        let manifest = fx.stage(ID, version);
+        let request = fx.request_with_preservation(&manifest, ID, None, true);
+        assert!(matches!(
+            execute(&fx.ctx(), &request),
+            Err(Error::WordpressConfigUnavailable)
+        ));
+        assert_eq!(fx.read("index.php").as_deref(), Some("<?php echo 'old';"));
+        assert_eq!(fs::read(&external).unwrap(), b"leave alone");
+        assert!(
+            fs::symlink_metadata(fx.site().join(WORDPRESS_CONFIG))
+                .unwrap()
+                .is_symlink()
+        );
+        assert!(!fx.pending());
     }
 
     #[test]

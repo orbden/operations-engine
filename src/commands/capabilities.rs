@@ -74,6 +74,8 @@ struct Features {
     /// `wordpress.migrateImport` accepts `application` in its plan and imports
     /// these applications; without this field it imports WordPress only.
     backup_import_applications: &'static [&'static str],
+    /// `site.importArchive` accepts the `preserveWordpressConfig` plan field.
+    site_archive_preserve_wordpress_config: bool,
     /// `panelState.put` accepts `backupJobs` in the server settings. An
     /// engine without this field rejects the key, so clients send it only when
     /// this is true.
@@ -408,6 +410,7 @@ pub fn run() -> Result<Response, ResponseBuildError> {
                 joomla_update_major: true,
                 debug_log_gzip: true,
                 backup_import_applications: &["wordpress", "joomla", "drupal"],
+                site_archive_preserve_wordpress_config: cfg!(unix),
                 panel_state_backup_jobs: cfg!(unix),
                 panel_state_operational_records: cfg!(unix),
                 content_recovery_evidence: true,

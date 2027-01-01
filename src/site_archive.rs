@@ -249,6 +249,8 @@ pub enum Error {
     /// An artifact is missing, not root-owned `0600` with one link, or does
     /// not match the manifest's size and SHA-256.
     ArtifactMismatch,
+    ArchiveOptionsConflict,
+    WordpressConfigUnavailable,
     ManifestOverLimit,
     UnsafeTarget,
     /// The destination root is on another filesystem than the content root,
@@ -315,6 +317,14 @@ impl Error {
             Self::ArtifactMismatch => (
                 ErrorCode::InvalidInput,
                 "the site archive is missing, unsafe, or does not match the manifest".into(),
+            ),
+            Self::ArchiveOptionsConflict => (
+                ErrorCode::Conflict,
+                "the original site import used a different configuration preservation option".into(),
+            ),
+            Self::WordpressConfigUnavailable => (
+                ErrorCode::InvalidInput,
+                "preserving wp-config.php requires a WordPress archive and an existing WordPress site with a readable, nonempty regular wp-config.php of at most 1 MiB in its root".into(),
             ),
             Self::ManifestOverLimit => (
                 ErrorCode::InvalidInput,

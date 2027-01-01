@@ -330,6 +330,10 @@ fn capabilities_describe_only_implemented_operations() {
     );
     assert_eq!(response["result"]["features"]["mutations"], true);
     assert_eq!(
+        response["result"]["features"]["siteArchivePreserveWordpressConfig"],
+        cfg!(unix)
+    );
+    assert_eq!(
         response["result"]["features"]["panelStateBackupJobs"],
         cfg!(unix)
     );
