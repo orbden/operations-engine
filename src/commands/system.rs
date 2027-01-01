@@ -10,6 +10,26 @@ use crate::{
 
 const CONFIG_PATH: &str = "/etc/operations-engine/config.json";
 
+#[cfg(unix)]
+fn host_service_failure(operation: &'static str, code: ErrorCode, message: &str) -> Response {
+    // Failed transaction replays carry the same code and message as the first failure.
+    if code == ErrorCode::UnsupportedPlatform
+        && matches!(
+            message,
+            crate::systemd::SERVICE_REQUIRED | crate::systemd::INSTALL_REQUIRED
+        )
+    {
+        Response::failure_with_details(
+            operation,
+            code,
+            message,
+            serde_json::json!({"reason": "systemdRequired"}),
+        )
+    } else {
+        Response::failure(operation, code, message)
+    }
+}
+
 pub fn run(command: SystemCommand) -> Result<Response, ResponseBuildError> {
     match command {
         SystemCommand::ActivateAutoupdatesConfig {
@@ -496,10 +516,7 @@ fn install_docker(request_id: &str, key: Option<&str>) -> Result<Response, Respo
     const OPERATION: &str = "system.installDocker";
     #[cfg(unix)]
     {
-        use crate::{
-            config::EngineConfig, filesystem::ManagedRoot, site::TrustedRoot,
-            system_install_docker as op,
-        };
+        use crate::{config::EngineConfig, filesystem::ManagedRoot, system_install_docker as op};
         use std::path::Path;
         let config = match EngineConfig::load_root_owned(Path::new(CONFIG_PATH)) {
             Ok(v) => v,
@@ -531,27 +548,14 @@ fn install_docker(request_id: &str, key: Option<&str>) -> Result<Response, Respo
                 ));
             }
         };
-        let open_apt_dir = |path: &str| {
-            std::fs::create_dir_all(path).ok()?;
-            ManagedRoot::open(&TrustedRoot::parse(Path::new(path)).ok()?).ok()
-        };
-        let (Some(keyrings_dir), Some(sources_dir)) = (
-            open_apt_dir(op::KEYRINGS_DIR),
-            open_apt_dir(op::SOURCES_DIR),
-        ) else {
-            return Ok(Response::failure(
-                OPERATION,
-                ErrorCode::Internal,
-                "apt configuration directories are unavailable",
-            ));
-        };
         let unowned: Vec<&Path> = op::UNOWNED_BINARIES.iter().map(Path::new).collect();
         let cli: Vec<&Path> = op::CLI_BINARIES.iter().map(Path::new).collect();
         let ctx = op::Context {
             engine_state: &state,
             os_release: Path::new(op::OS_RELEASE),
-            keyrings_dir: &keyrings_dir,
-            sources_dir: &sources_dir,
+            systemd_run_dir: Path::new(crate::systemd::RUN_DIR),
+            keyrings_dir: Path::new(op::KEYRINGS_DIR),
+            sources_dir: Path::new(op::SOURCES_DIR),
             sources_list: Path::new(op::SOURCES_LIST),
             unowned_binaries: &unowned,
             cli_binaries: &cli,
@@ -570,7 +574,7 @@ fn install_docker(request_id: &str, key: Option<&str>) -> Result<Response, Respo
             Err(op::Error::PostCommit { result }) => Response::success(OPERATION, *result),
             Err(e) => {
                 let (code, message) = e.protocol();
-                Ok(Response::failure(OPERATION, code, &message))
+                Ok(host_service_failure(OPERATION, code, &message))
             }
         }
     }
@@ -759,6 +763,8 @@ fn start_docker(request_id: &str, key: Option<&str>) -> Result<Response, Respons
             engine_state: &state,
             start_program: program,
             start_args: args,
+            systemd_run_dir: (!cfg!(target_os = "macos"))
+                .then(|| std::path::Path::new(crate::systemd::RUN_DIR)),
         };
         match system_start_docker::execute(&ctx, &request, &CancellationToken::default()) {
             Ok(v) | Err(system_start_docker::Error::PostCommit { result: v }) => {
@@ -766,7 +772,7 @@ fn start_docker(request_id: &str, key: Option<&str>) -> Result<Response, Respons
             }
             Err(e) => {
                 let (code, message) = e.protocol();
-                Ok(Response::failure(
+                Ok(host_service_failure(
                     system_start_docker::OPERATION,
                     code,
                     &message,
@@ -1254,7 +1260,7 @@ fn service(
         let ctx = svc::Context {
             engine_state: &state,
             systemctl_program: "systemctl",
-            systemd_run_dir: std::path::Path::new(crate::agent_systemd::RUN_DIR),
+            systemd_run_dir: std::path::Path::new(crate::systemd::RUN_DIR),
         };
         match svc::execute(&ctx, &request, &CancellationToken::default()) {
             Ok(v) | Err(svc::Error::PostCommit { result: v }) => {
@@ -1262,15 +1268,7 @@ fn service(
             }
             Err(e) => {
                 let (code, message) = e.protocol();
-                if code == ErrorCode::UnsupportedPlatform {
-                    return Ok(Response::failure_with_details(
-                        svc::OPERATION,
-                        code,
-                        &message,
-                        serde_json::json!({"reason": "systemdRequired"}),
-                    ));
-                }
-                Ok(Response::failure(svc::OPERATION, code, &message))
+                Ok(host_service_failure(svc::OPERATION, code, &message))
             }
         }
     }
@@ -1493,7 +1491,11 @@ fn install_netdata(request_id: &str, key: Option<&str>) -> Result<Response, Resp
             }
             Err(e) => {
                 let (code, message) = e.protocol();
-                Ok(Response::failure(system_netdata::OPERATION, code, &message))
+                Ok(host_service_failure(
+                    system_netdata::OPERATION,
+                    code,
+                    &message,
+                ))
             }
         }
     }

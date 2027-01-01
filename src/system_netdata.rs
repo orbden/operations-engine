@@ -109,6 +109,7 @@ pub enum Error {
     Run(Stage, process::ProcessRunError),
     Rejected(Stage, SubprocessDiagnostics),
     UnsupportedHost(String),
+    SystemdRequired,
     UnmanagedConfig,
     PostCommit { result: InstallResult },
     Replayed { code: ErrorCode, message: String },
@@ -137,6 +138,10 @@ impl Error {
                 stage.message().into(),
             ),
             Self::UnsupportedHost(why) => (ErrorCode::UnsupportedPlatform, why.clone()),
+            Self::SystemdRequired => (
+                ErrorCode::UnsupportedPlatform,
+                crate::systemd::INSTALL_REQUIRED.into(),
+            ),
             Self::UnmanagedConfig => (
                 ErrorCode::Conflict,
                 "/etc/netdata/netdata.conf already exists; install Netdata yourself".into(),
@@ -243,6 +248,12 @@ fn install(ctx: &Context<'_>, cancel: &CancellationToken) -> Result<bool, Error>
         .map_err(|_| Error::UnsupportedHost("missing a readable os-release".into()))?;
     let (distribution, codename) =
         supported_release(&os_release).map_err(Error::UnsupportedHost)?;
+    let systemd_run_dir = ctx
+        .root
+        .join(crate::systemd::RUN_DIR.trim_start_matches('/'));
+    if !crate::systemd::is_running(&systemd_run_dir).map_err(Error::Io)? {
+        return Err(Error::SystemdRequired);
+    }
     // Ours from an earlier, failed attempt is written again.
     match std::fs::read_to_string(ctx.root.join("etc/netdata/netdata.conf")) {
         Ok(text) if text != CONFIG => return Err(Error::UnmanagedConfig),
@@ -431,9 +442,22 @@ mod tests {
     }
 
     fn run(os: &str, installed: bool, apt_exit: i32, config: Option<&str>) -> Run {
+        run_with_systemd(os, installed, apt_exit, config, true)
+    }
+
+    fn run_with_systemd(
+        os: &str,
+        installed: bool,
+        apt_exit: i32,
+        config: Option<&str>,
+        systemd_running: bool,
+    ) -> Run {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         fs::create_dir_all(root.join("etc/netdata")).unwrap();
+        if systemd_running {
+            fs::create_dir_all(root.join("run/systemd/system")).unwrap();
+        }
         fs::write(root.join("etc/os-release"), os).unwrap();
         if let Some(text) = config {
             fs::write(root.join("etc/netdata/netdata.conf"), text).unwrap();
@@ -465,6 +489,18 @@ mod tests {
     }
 
     const NOBLE: &str = "ID=ubuntu\nVERSION_CODENAME=noble\n";
+
+    #[test]
+    fn requires_systemd_before_installing_and_accepts_an_existing_installation() {
+        let absent = run_with_systemd(NOBLE, false, 0, None, false);
+        assert!(matches!(absent.result, Err(Error::SystemdRequired)));
+        assert!(absent.calls().is_empty());
+        assert!(!absent.has(SOURCES_PATH) && !absent.has(KEYRING_PATH));
+        assert!(!absent.has("etc/netdata/netdata.conf"));
+        let already_installed = run_with_systemd(NOBLE, true, 0, None, false);
+        assert!(!already_installed.result.as_ref().unwrap().changed);
+        assert!(already_installed.calls().is_empty());
+    }
 
     #[test]
     fn writes_the_localhost_config_and_the_repository_then_installs() {

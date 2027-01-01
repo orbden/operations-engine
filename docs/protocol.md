@@ -2443,6 +2443,19 @@ directory, the Engine records a failed transaction and returns
 No subprocess is started. An I/O error while checking the directory remains an
 internal error. Replay returns the original outcome.
 
+`system.startDocker` uses the same refusal on Unix hosts where it starts a
+systemd unit. On macOS, the legacy operation opens Docker Desktop.
+
+## `system.installDocker`
+
+`system install-docker` installs Docker Engine and Compose v2 from Docker's
+apt repository on Debian 12/13 and Ubuntu 22.04/24.04 (amd64 or arm64). It
+requires running systemd to enable and verify the service. When systemd is
+absent, it records a failed transaction and returns `UNSUPPORTED_PLATFORM`
+with `error.details = {"reason":"systemdRequired"}` before creating apt
+directories, configuring the repository or installing any packages. A replay
+returns the same outcome. Use a new request after correcting the host.
+
 ## `system.grantDockerAccess`
 
 `system grant-docker-access --user NAME --request-id UUID [--idempotency-key KEY]` adds one local account to the `docker` group. A server whose SSH user is not root needs this after `system.installDocker`. Membership of `docker` equals root on the host, so the install never does it: the client asks the user and calls this operation on its own.
@@ -2469,6 +2482,8 @@ as unknown.
 
 `system install-netdata` installs the Netdata agent from Netdata's apt
 repository (key compiled in), on the releases `system.installDocker` accepts.
+Installing a new copy requires running systemd. The operation returns the
+same `systemdRequired` refusal before writing either configuration or apt files.
 `netdata.conf` with `bind to = localhost` is written first. A Netdata that is
 already there is left alone (`changed: false`); a foreign `netdata.conf` without
 one is refused. The result is `{changed, completedAtUnixSecs}`.
