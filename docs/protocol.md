@@ -2282,6 +2282,31 @@ outcome after timeout/reconnect. It does not orchestrate these steps or run
 compensation over SSH. The optional database provisioning flow remains a
 separate desktop-owned scope; it is not part of this composite.
 
+## `site.delete` and `site.resumeDelete`
+
+`site delete --request-file <path> --request-id <uuid> --idempotency-key <key>`
+takes a private, root-owned JSON request with `domain`, `runtimeId`,
+`routeHash`, `runtimeHash`, optional `maintenanceHash`, and optional
+`files` (`relativeRoot`, release `siteId`, and `dataDir`). Supplying
+`files` explicitly confirms permanent content removal. The hashes bind the
+request to the configurations the caller reviewed.
+
+The Engine validates the existing configuration and file targets, then
+persists the plan before removing the route. It checkpoints removal of the
+route, runtime config, site service and optional content before releasing the
+site identity and stopping an idle runtime. The journal stores file identity
+and configuration hashes. Passwords and configuration contents stay out of it.
+The deployment and routing steps share the WCP stack lock. The file removal
+also takes the site root's resource locks.
+
+An interrupted transaction is listed by `operation.incomplete`. Run
+`site resume-delete --domain <domain> --request-id <original uuid>` to
+finish the saved plan. A held lock, changed configuration or replacement
+directory prevents unsafe recovery. A terminal replay returns the original
+result with `replayed: true`. Database and other external service deletions
+are separate operations. Test builds can interrupt the run with
+`WCP_FAILPOINT=site-delete-after-route`.
+
 ## `site.publishStatic`, `site.staticStatus` and `site.recoverStatic`
 
 `site publish-static --request-file <root-owned JSON> --request-id <uuid>

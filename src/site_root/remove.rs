@@ -16,6 +16,7 @@ pub struct RemoveRequest {
     /// as the site directory; absent is a success.
     pub data_dir: bool,
     pub(crate) expected_owner: Option<(u32, u32)>,
+    pub(crate) expected_targets: Option<Vec<RemovalTarget>>,
     pub request_id: RequestId,
     pub idempotency_key: Option<IdempotencyKey>,
 }
@@ -43,6 +44,7 @@ impl RemoveRequest {
             confirm_contents,
             data_dir: false,
             expected_owner: None,
+            expected_targets: None,
             request_id,
             idempotency_key,
         })
@@ -70,6 +72,49 @@ pub(super) struct Target {
     pub(super) contents: usize,
     /// Remove the ancestors named by `names[..len - 1]` too, while empty.
     pub(super) prune: bool,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RemovalTarget {
+    path: PathBuf,
+    device: u64,
+    inode: u64,
+}
+
+impl RemovalTarget {
+    pub(crate) fn new(path: PathBuf, metadata: cap_std::fs::Metadata) -> Self {
+        Self {
+            path,
+            device: metadata.dev(),
+            inode: metadata.ino(),
+        }
+    }
+
+    fn for_target(target: &Target) -> Result<Self, Error> {
+        let metadata = target.dir.own_metadata().map_err(Error::Io)?;
+        Ok(Self::new(target.path.clone(), metadata))
+    }
+}
+
+pub(crate) fn removal_targets(
+    roots: &[TrustedRoot],
+    manifests_dir: &Path,
+    req: &RemoveRequest,
+) -> Result<Vec<RemovalTarget>, Error> {
+    let (root, _) = locate(roots, &req.domain, req.site_id.as_ref(), req.data_dir)?;
+    resolve_targets(
+        root,
+        manifests_dir,
+        0,
+        &req.domain,
+        &req.relative_root,
+        req.site_id.as_ref(),
+        req.data_dir,
+    )?
+    .iter()
+    .map(RemovalTarget::for_target)
+    .collect()
 }
 
 /// Removes `<content root>/<domain>` and, when the request names a site id,
@@ -148,6 +193,13 @@ pub(super) fn remove(
         req.site_id.as_ref(),
         req.data_dir,
     )?;
+    if let Some(expected) = &req.expected_targets {
+        for target in &targets {
+            if !expected.contains(&RemovalTarget::for_target(target)?) {
+                return Err(Error::HashMismatch);
+            }
+        }
+    }
     if let Some((uid, gid)) = req.expected_owner {
         for target in &targets {
             let metadata = target.dir.own_metadata().map_err(Error::Io)?;

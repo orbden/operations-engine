@@ -162,6 +162,8 @@ pub const OPERATIONS: &[&str] = &[
     "site.recoverDeployment",
     "site.create",
     "site.recoverCreate",
+    "site.delete",
+    "site.resumeDelete",
     "site.publishStatic",
     "site.staticStatus",
     "site.recoverStatic",

@@ -123,6 +123,10 @@ pub mod site_archive;
 pub mod site_create;
 #[cfg(unix)]
 pub mod site_create_host;
+#[cfg(unix)]
+pub mod site_delete;
+#[cfg(unix)]
+mod site_delete_host;
 pub mod site_enroll;
 pub mod site_error_pages;
 #[cfg(unix)]

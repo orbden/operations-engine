@@ -6,6 +6,23 @@ const ID: &str = "123e4567-e89b-12d3-a456-426614174000";
 const OTHER_ID: &str = "123e4567-e89b-12d3-a456-426614174001";
 const THIRD_ID: &str = "123e4567-e89b-12d3-a456-426614174002";
 
+#[test]
+fn guarded_removal_preserves_a_replacement_directory() {
+    let fixture = Fixture::new();
+    fixture.site("shop.test");
+    let roots = std::slice::from_ref(&fixture.content);
+    let mut request = RemoveRequest::parse("shop.test", None, None, true, ID, None).unwrap();
+    request.expected_targets = Some(removal_targets(roots, fixture._dir.path(), &request).unwrap());
+    fs::rename(fixture.path("shop.test"), fixture.path("old-shop.test")).unwrap();
+    fixture.site("shop.test");
+    assert!(matches!(
+        remove_root(&fixture.state, roots, fixture._dir.path(), 0, &request),
+        Err(Error::HashMismatch)
+    ));
+    assert!(fixture.path("shop.test/index.php").exists());
+    assert!(fixture.path("old-shop.test/index.php").exists());
+}
+
 struct Fixture {
     _dir: tempfile::TempDir,
     state: ManagedRoot,
