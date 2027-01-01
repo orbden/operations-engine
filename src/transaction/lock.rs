@@ -61,6 +61,13 @@ impl std::os::fd::AsRawFd for SiteLockGuard<'_> {
     }
 }
 
+#[cfg(target_os = "linux")]
+impl std::os::fd::AsFd for SiteLockGuard<'_> {
+    fn as_fd(&self) -> std::os::fd::BorrowedFd<'_> {
+        self._file.as_fd()
+    }
+}
+
 #[derive(Debug, Eq, PartialEq)]
 pub enum LockError {
     /// Another request holds the lock right now. `holder` is `None` when

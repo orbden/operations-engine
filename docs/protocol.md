@@ -2129,6 +2129,11 @@ starts a backup. The result is `{"closed": true, "filesRemoved": 1}`; for a
 transaction that is no longer in progress it is `{"closed": false,
 "filesRemoved": 0}` and nothing is touched.
 
+On Linux, the rclone process for `backup.importRemote` is killed when its
+Engine launcher dies and retains the import lock until it exits. Discarding
+while that lock is still held returns `CONFLICT` and can be retried. Once
+discard completes, that downloader cannot create another partial file.
+
 A trigger or a deletion has no partial output (the agent has its own lock and
 cleanup; a deletion removes one file in one step), so for those nothing is
 removed and the record is closed with the message that its outcome was not
