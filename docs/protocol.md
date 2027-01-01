@@ -2405,6 +2405,19 @@ explicit recovery; it does not prove that an orphaned DB client has stopped.
 Clients must still obtain offline/all-prior-clients-stopped confirmation and
 `db.recoverRestore` rechecks identity and integrity under its mutation lock.
 
+## `system.service`
+
+`system service --unit <docker|netdata> --action <start|restart> --request-id
+<uuid> [--idempotency-key <key>]` starts or restarts a host unit and verifies
+that it is active. Restarting Docker requires `--confirmation
+SERVICE_RESTART_DOCKER`.
+
+The host must be running systemd. If `/run/systemd/system` is absent or not a
+directory, the Engine records a failed transaction and returns
+`UNSUPPORTED_PLATFORM` with `error.details = {"reason":"systemdRequired"}`.
+No subprocess is started. An I/O error while checking the directory remains an
+internal error. Replay returns the original outcome.
+
 ## `system.grantDockerAccess`
 
 `system grant-docker-access --user NAME --request-id UUID [--idempotency-key KEY]` adds one local account to the `docker` group. A server whose SSH user is not root needs this after `system.installDocker`. Membership of `docker` equals root on the host, so the install never does it: the client asks the user and calls this operation on its own.
