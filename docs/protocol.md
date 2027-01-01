@@ -2184,6 +2184,17 @@ marker until the transaction outcome is saved. `site.recoverContent` can
 discard an interrupted staging tree or restore the original after a failed
 publication. A committed transaction keeps the published tree.
 
+Clients that see `features.siteArchivePreserveWordpressConfig: true` can send
+`preserveWordpressConfig: true` in the import plan. The Engine verifies that
+the existing site and the staged tree contain `wp-includes/version.php` and
+copies the existing root `wp-config.php` into the staged tree before
+publication. The current file must be a nonempty regular file of at most
+1 MiB. The Engine keeps it private (`0600`) and sets the destination site
+ownership. Missing or linked configuration prevents publication. This import
+operates on files and needs the same verified archive manifest as the default
+import. The result reports `preservedWordpressConfig`. A replay with a
+different preservation option returns `CONFLICT`.
+
 ## `site.inspectBackup`
 
 Reads a backup of a WordPress, Joomla, Drupal or Nextcloud site and says what it
