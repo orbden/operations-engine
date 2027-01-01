@@ -11,20 +11,17 @@
 //! Then, under the destination root's resource lock and a `pending/<root>.json`
 //! marker, one per root so that a failed restore of one site blocks only that
 //! site (the recovery shape of `wordpress.migrateImport`, whose marker is one
-//! per scope): the existing root
-//! moves to `<content root>/.wcp-sync-<request id>/site` (a rename, so no
-//! second copy of the old tree), the archive is extracted with the bounded
-//! `tar_extract` reader into a fresh directory that takes the old root's mode,
-//! and ownership is repaired to the site's UID/GID. Any failure removes the
-//! new directory and renames the old one back; if that itself fails the marker
-//! and the snapshot stay for manual repair (`RecoveryRequired`).
+//! per scope): the archive is extracted into a private staging directory with
+//! the bounded `tar_extract` reader and ownership is repaired there. Only
+//! then does the existing root move to `<content root>/.wcp-sync-<request id>/site`
+//! and the staged tree take its place. The pending marker remains until the
+//! outcome is recorded. Failed publication restores the original directory.
 //!
 //! After a commit the snapshot is kept, but only one per root: the snapshot a
 //! previous import left for the same root is removed (the record of which one
 //! it was lives in `site-sync/snapshots/<hash of the root>.json` in the engine
 //! state). The staged archive is removed whatever happened.
 
-use crate::util::sha256_hex;
 use std::{
     fs,
     io::{self, Seek},
@@ -46,7 +43,7 @@ use crate::{
     site::{SiteRelativePath, TrustedRoot},
     tar_extract::{self, Limits},
     transaction::{IdempotencyKey, RequestId, resource_lock},
-    wordpress_migrate_export::sha256_file,
+    util::sha256_reader,
 };
 
 pub const OPERATION: &str = "site.importArchive";
@@ -147,6 +144,12 @@ pub fn execute(ctx: &Context<'_>, req: &Request) -> Result<ImportResult, Error> 
     let _resource_lock = resource_lock::acquire(ctx.engine_state, &req.dest_root, req.request_id)
         .map_err(|_| Error::ResourceBusy)?;
     let artifact = artifact_path(ctx.artifact_dir, req.request_id);
+    let pending = rel(&format!(
+        "pending/{}.json",
+        resource_lock::canonical_hash(&req.dest_root)
+    ));
+    let mut published = false;
+    let mut artifact_consumed = false;
     let result = run_admitted(
         ctx.engine_state,
         SCOPE,
@@ -160,13 +163,30 @@ pub fn execute(ctx: &Context<'_>, req: &Request) -> Result<ImportResult, Error> 
                 &manifest.archive.sha256,
                 manifest.archive.bytes,
             )?;
-            import_with_recovery(ctx, req, scope, &relative, file)
+            // Extraction keeps the validated handle. Unlink its staging name
+            // before mutation so a crash does not leave a second copy there.
+            fs::remove_file(&artifact).map_err(Error::Io)?;
+            artifact_consumed = true;
+            let result = import_with_recovery(ctx, req, scope, &pending, &relative, file)?;
+            published = true;
+            Ok(result)
         },
     );
+    if published && result.is_ok() {
+        crate::failpoint::hit("import.after-commit");
+        if let Ok(scope) = ctx.engine_state.open_managed_dir(&rel(SCOPE)) {
+            let _ = scope.remove_file(&pending);
+        }
+    }
     // The staged archive holds the site's configuration files: it goes
     // whatever happened.
-    let _ = fs::remove_file(&artifact);
-    result
+    if !artifact_consumed {
+        let _ = fs::remove_file(&artifact);
+    }
+    match result {
+        Err(Error::PostCommit(_)) => Err(Error::RecoveryRequired),
+        result => result,
+    }
 }
 
 /// Opens the archive without following a symlink, checks it is a root-owned
@@ -192,7 +212,7 @@ fn verify_artifact(
     {
         return Err(Error::ArtifactMismatch);
     }
-    let (total, digest) = sha256_file(path).map_err(|_| Error::ArtifactMismatch)?;
+    let (total, digest) = sha256_reader(&mut file).map_err(|_| Error::ArtifactMismatch)?;
     if total != bytes || !digest.eq_ignore_ascii_case(sha256) {
         return Err(Error::ArtifactMismatch);
     }
@@ -204,6 +224,7 @@ fn import_with_recovery(
     ctx: &Context<'_>,
     req: &Request,
     scope: &ManagedRoot,
+    pending: &SiteRelativePath,
     relative: &SiteRelativePath,
     archive: fs::File,
 ) -> Result<ImportResult, Error> {
@@ -252,10 +273,10 @@ fn import_with_recovery(
     ensure_space(&canonical_root, req.manifest.content_bytes)?;
 
     scope.create_dir_all(&rel("pending")).map_err(Error::Io)?;
-    let pending = rel(&format!("pending/{}.json", root_hash(&req.dest_root)));
     let snapshot_dir = SiteRelativePath::parse(snapshot_dir_name(req.request_id))
         .expect("a canonical UUID forms a valid path");
     let saved = child(&snapshot_dir, "site");
+    let staged = child(&snapshot_dir, "staged");
     let marker = serde_json::to_vec(&serde_json::json!({
         "requestId": req.request_id,
         "destRoot": req.dest_root,
@@ -263,22 +284,18 @@ fn import_with_recovery(
     }))
     .map_err(|_| Error::UnsafeTarget)?;
     scope
-        .create_new(&pending, &marker)
+        .create_new(pending, &marker)
         .map_err(|_| Error::RecoveryRequired)?;
 
     let mut moved = false;
-    let mut created = false;
+    let mut staging_created = false;
     let mut summary = tar_extract::Summary::default();
     let work = (|| -> Result<(), Error> {
         content.create_dir(&snapshot_dir).map_err(Error::Io)?;
+        staging_created = true;
         content.set_mode(&snapshot_dir, 0o700).map_err(Error::Io)?;
-        content.rename(relative, &saved).map_err(Error::Io)?;
-        moved = true;
-        content.create_dir(relative).map_err(Error::Io)?;
-        created = true;
-        content.set_mode(relative, old_mode).map_err(Error::Io)?;
-        crate::failpoint::hit("import.after-move");
-        let dest = content.open_managed_dir(relative).map_err(Error::Io)?;
+        content.create_dir(&staged).map_err(Error::Io)?;
+        let dest = content.open_managed_dir(&staged).map_err(Error::Io)?;
         let (max_entries, max_bytes) = limits();
         summary = tar_extract::extract(
             GzDecoder::new(io::BufReader::new(archive)),
@@ -290,27 +307,32 @@ fn import_with_recovery(
         )
         .map_err(Error::Extract)?;
         crate::failpoint::hit("import.after-extract");
-        repair_tree(&absolute, req.dest_uid, req.dest_gid, &[]).map_err(Error::Io)?;
-        // What replaced the root is a directory the site's user owns.
-        let after = fs::symlink_metadata(&absolute).map_err(|_| Error::UnsafeTarget)?;
+        let staged_absolute = canonical_root.join(staged.as_path());
+        repair_tree(&staged_absolute, req.dest_uid, req.dest_gid, &[]).map_err(Error::Io)?;
+        content.set_mode(&staged, old_mode).map_err(Error::Io)?;
+        let after = fs::symlink_metadata(&staged_absolute).map_err(|_| Error::UnsafeTarget)?;
         if !after.is_dir() || after.uid() != req.dest_uid {
             return Err(Error::UnsafeTarget);
         }
+        let current = fs::symlink_metadata(&absolute).map_err(|_| Error::UnsafeTarget)?;
+        if !current.is_dir() || current.dev() != existing.dev() || current.ino() != existing.ino() {
+            return Err(Error::UnsafeTarget);
+        }
+        content.rename(relative, &saved).map_err(Error::Io)?;
+        moved = true;
+        crate::failpoint::hit("import.after-move");
+        content.rename(&staged, relative).map_err(Error::Io)?;
         Ok(())
     })();
 
     if let Err(error) = work {
-        let removed = !created || content.remove_dir_all(relative).is_ok();
-        let restored = if moved && removed {
-            content.rename(&saved, relative).is_ok()
-        } else {
-            !moved
-        };
-        if !removed || !restored {
+        if moved && content.rename(&saved, relative).is_err() {
             return Err(Error::RecoveryRequired);
         }
-        let _ = content.remove_dir_all(&snapshot_dir);
-        scope.remove_file(&pending).map_err(Error::Io)?;
+        if staging_created && content.remove_dir_all(&snapshot_dir).is_err() {
+            return Err(Error::RecoveryRequired);
+        }
+        scope.remove_file(pending).map_err(Error::Io)?;
         return Err(error);
     }
 
@@ -322,8 +344,6 @@ fn import_with_recovery(
         std::slice::from_ref(ctx.content_root),
         std::time::SystemTime::now(),
     );
-    // A crash before this point leaves pending.json and prevents a blind retry.
-    let _ = scope.remove_file(&pending);
     Ok(ImportResult {
         snapshot_id: req.request_id.to_string(),
         entries: summary.entries,
@@ -334,15 +354,10 @@ fn import_with_recovery(
     })
 }
 
-/// SHA-256 of the root path, hex: names the root's marker and snapshot record.
-fn root_hash(root: &Path) -> String {
-    sha256_hex(root.as_os_str().as_encoded_bytes())
-}
-
 fn record_rel(root: &Path) -> SiteRelativePath {
     rel(&format!(
         "{EXPORTS_DIR}/{SNAPSHOT_RECORDS}/{}.json",
-        root_hash(root)
+        resource_lock::canonical_hash(root)
     ))
 }
 
@@ -393,6 +408,7 @@ mod tests {
     use flate2::{Compression, write::GzEncoder};
 
     use super::*;
+    use crate::wordpress_migrate_export::sha256_file;
     use crate::{
         site_archive::{ARCHIVE_FILE, Manifest},
         tar_extract::ExtractError,
@@ -565,6 +581,114 @@ mod tests {
         assert!(!fx.pending());
     }
 
+    #[cfg(feature = "failpoints")]
+    #[test]
+    fn archive_import_subprocess() {
+        let Some(base) = std::env::var_os("WCP_TEST_ARCHIVE_PUBLISH") else {
+            return;
+        };
+        let base = PathBuf::from(base);
+        let state_root = TrustedRoot::parse(base.join("state")).unwrap();
+        let state = ManagedRoot::open(&state_root).unwrap();
+        let plan = fs::read_to_string(base.join("plan.json")).unwrap();
+        let context = Context {
+            engine_state: &state,
+            state_root: &state_root,
+            content_root: &TrustedRoot::parse(base.join("www")).unwrap(),
+            artifact_dir: &base.join("staging"),
+            artifact_owner_uid: unsafe { libc::geteuid() },
+        };
+        execute(
+            &context,
+            &Request::parse(&plan, ID, Some("archive-publish")).unwrap(),
+        )
+        .unwrap();
+        panic!("the archive import did not reach its crash point");
+    }
+
+    #[cfg(feature = "failpoints")]
+    #[test]
+    fn interrupted_staging_and_publication_recover_from_the_same_marker() {
+        use crate::site_reconcile;
+        use std::os::unix::process::ExitStatusExt;
+
+        for (point, expected, recovered) in [
+            (
+                "import.after-extract",
+                Some("<?php echo 'old';"),
+                "<?php echo 'old';",
+            ),
+            ("import.after-move", None, "<?php echo 'old';"),
+            (
+                "import.after-commit",
+                Some("<?php echo 'new';"),
+                "<?php echo 'new';",
+            ),
+        ] {
+            let fx = Fixture::new();
+            fx.existing_site();
+            let manifest = fx.stage(ID, |_| {});
+            let plan = serde_json::json!({
+                "manifest": manifest,
+                "destRoot": fx.site(),
+                "destUid": fx.uid,
+                "destGid": fx.gid,
+            });
+            fs::write(fx.base.join("plan.json"), plan.to_string()).unwrap();
+            let child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "site_archive::import::tests::archive_import_subprocess",
+                ])
+                .env("WCP_TEST_ARCHIVE_PUBLISH", &fx.base)
+                .env("WCP_FAILPOINT", point)
+                .output()
+                .unwrap();
+            assert_eq!(
+                child.status.signal(),
+                Some(libc::SIGKILL),
+                "{point}: {child:?}"
+            );
+            assert_eq!(fx.read("index.php").as_deref(), expected);
+            assert!(fx.pending());
+            assert_eq!(fx.staged_left(), 0);
+            let scope = fx.state.open_managed_dir(&rel(SCOPE)).unwrap();
+            let txn =
+                crate::transaction::state::load(&scope, &rel(&format!("transactions/{ID}.json")))
+                    .unwrap();
+            let committed = txn.status == crate::transaction::state::TransactionStatus::Committed;
+            assert_eq!(committed, point == "import.after-commit");
+            let recovery = site_reconcile::Request::parse_targeted(
+                SECOND_ID,
+                &serde_json::json!({"target": {
+                    "operation": OPERATION, "resource": fx.site(), "originalRequestId": ID,
+                    "confirmOffline": true, "confirmClientsStopped": true,
+                }})
+                .to_string(),
+                "recover-archive",
+            )
+            .unwrap();
+            let context = site_reconcile::Context {
+                engine_state: &fx.state,
+                state_root: fx.state_root.as_path(),
+                content_roots: std::slice::from_ref(&fx.content),
+                recovery_root: None,
+                docker_program: "unused",
+                migrate: None,
+            };
+            let result = site_reconcile::reconcile(&context, &recovery).unwrap();
+            assert_eq!(
+                result.rolled_back.len() + result.cleared.len(),
+                1,
+                "{result:?}"
+            );
+            assert_eq!(fx.read("index.php").as_deref(), Some(recovered));
+            assert!(!fx.pending());
+            assert_eq!(fx.snapshot(ID).exists(), committed);
+            assert!(!fx.snapshot(ID).join("staged").exists());
+        }
+    }
+
     #[test]
     fn a_second_import_keeps_only_one_snapshot_per_root() {
         let fx = Fixture::new();
@@ -735,7 +859,10 @@ mod tests {
         scope.create_dir_all(&rel("pending")).unwrap();
         scope
             .create_new(
-                &rel(&format!("pending/{}.json", root_hash(&fx.site()))),
+                &rel(&format!(
+                    "pending/{}.json",
+                    resource_lock::canonical_hash(&fx.site())
+                )),
                 b"{}",
             )
             .unwrap();
@@ -756,7 +883,13 @@ mod tests {
         let scope = open_scope_for_test(&fx);
         scope.create_dir_all(&rel("pending")).unwrap();
         scope
-            .create_new(&rel(&format!("pending/{}.json", root_hash(&other))), b"{}")
+            .create_new(
+                &rel(&format!(
+                    "pending/{}.json",
+                    resource_lock::canonical_hash(&other)
+                )),
+                b"{}",
+            )
             .unwrap();
         let manifest = fx.stage(ID, |_| {});
         execute(&fx.ctx(), &fx.request(&manifest, ID, None)).unwrap();
