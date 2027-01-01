@@ -375,6 +375,11 @@ pub enum SiteCommand {
         #[arg(long = "idempotency-key")]
         idempotency_key: Option<String>,
     },
+    /// Validate a staged files-only archive and return its import manifest.
+    InspectArchive {
+        #[arg(long = "request-id")]
+        request_id: String,
+    },
     /// Remove one site archive export, one destination snapshot, or all stale
     /// exports.
     DiscardArchive {
@@ -506,6 +511,7 @@ impl SiteCommand {
             Self::RenameIdentity { .. } => "site.renameIdentity",
             Self::ExportArchive { .. } => "site.exportArchive",
             Self::ImportArchive { .. } => "site.importArchive",
+            Self::InspectArchive { .. } => "site.inspectArchive",
             Self::DiscardArchive { .. } => "site.discardArchive",
             Self::InspectBackup { .. } => "site.inspectBackup",
             Self::RecoverContent { .. } => "site.recoverContent",

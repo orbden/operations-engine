@@ -252,6 +252,7 @@ pub enum Error {
     ArchiveOptionsConflict,
     WordpressConfigUnavailable,
     ManifestOverLimit,
+    CompressedArchiveOverLimit,
     UnsafeTarget,
     /// The destination root is on another filesystem than the content root,
     /// where the snapshot of the previous state has to go (a rename).
@@ -330,6 +331,10 @@ impl Error {
                 ErrorCode::InvalidInput,
                 "the site exceeds the 20 GiB / 1M entries sync limits".into(),
             ),
+            Self::CompressedArchiveOverLimit => (
+                ErrorCode::InvalidInput,
+                "the compressed site archive exceeds the 22 GiB inspection limit".into(),
+            ),
             Self::UnsafeTarget => (
                 ErrorCode::InvalidInput,
                 "the destination root is outside the content root, a symlink, a mount point \
@@ -347,8 +352,7 @@ impl Error {
             {
                 (
                     ErrorCode::InvalidInput,
-                    "the destination ran out of disk space while the archive was extracted; \
-                 the destination was restored"
+                    "the destination ran out of disk space while the archive was extracted"
                         .into(),
                 )
             }
@@ -356,16 +360,16 @@ impl Error {
                 ErrorCode::InvalidInput,
                 format!(
                     "the archive contains an entry that is not allowed (hardlink, device, \
-                     absolute or escaping path or symlink): {name}; the destination was restored"
+                     absolute or escaping path or symlink): {name}"
                 ),
             ),
             Self::Extract(ExtractError::TooManyEntries | ExtractError::TooLarge) => (
                 ErrorCode::InvalidInput,
-                "the archive exceeds the sync limits; the destination was restored".into(),
+                "the archive exceeds the sync limits".into(),
             ),
             Self::Extract(_) => (
                 ErrorCode::InvalidInput,
-                "the site archive is corrupt; the destination was restored".into(),
+                "the site archive is corrupt".into(),
             ),
             Self::RecoveryUncertain => (ErrorCode::Conflict,"recovery completion is unknown; stop all prior clients before a new explicit recovery".into()),
             Self::RecoveryRequired => (

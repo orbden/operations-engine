@@ -101,6 +101,7 @@ pub fn run(command: SiteCommand) -> Result<Response, ResponseBuildError> {
             request_id,
             idempotency_key,
         } => import_archive(&request_file, &request_id, idempotency_key.as_deref()),
+        SiteCommand::InspectArchive { request_id } => inspect_archive(&request_id),
         SiteCommand::DiscardArchive {
             kind,
             archive_id,
@@ -1240,6 +1241,37 @@ fn export_archive(
             EXPORT_OPERATION,
             ErrorCode::UnsupportedPlatform,
             "site.exportArchive requires a Unix host",
+        ))
+    }
+}
+
+fn inspect_archive(request_id: &str) -> Result<Response, ResponseBuildError> {
+    use crate::site_archive::import::INSPECT_OPERATION;
+    #[cfg(unix)]
+    {
+        let Ok(id) = crate::transaction::RequestId::parse(request_id) else {
+            return Ok(Response::failure(
+                INSPECT_OPERATION,
+                ErrorCode::InvalidInput,
+                "request-id must be a canonical UUID",
+            ));
+        };
+        let staging = std::path::Path::new("/etc/operations-engine/staging");
+        match crate::site_archive::import::inspect_archive(staging, 0, id) {
+            Ok(manifest) => Response::success(INSPECT_OPERATION, manifest),
+            Err(error) => {
+                let (code, message) = error.protocol();
+                Ok(Response::failure(INSPECT_OPERATION, code, &message))
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = request_id;
+        Ok(Response::failure(
+            INSPECT_OPERATION,
+            ErrorCode::UnsupportedPlatform,
+            "site.inspectArchive requires a Unix host",
         ))
     }
 }

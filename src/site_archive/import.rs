@@ -24,7 +24,7 @@
 
 use std::{
     fs,
-    io::{self, Seek},
+    io::{self, Read, Seek},
     os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
 };
@@ -47,11 +47,13 @@ use crate::{
 };
 
 pub const OPERATION: &str = "site.importArchive";
+pub const INSPECT_OPERATION: &str = "site.inspectArchive";
 
 const SCOPE: &str = "site-archive-import";
 const ARTIFACT_KIND: &str = "site.tar.gz";
 const WORDPRESS_CONFIG: &str = "wp-config.php";
 const MAX_WORDPRESS_CONFIG_BYTES: u64 = 1024 * 1024;
+const MAX_COMPRESSED_INSPECTION_BYTES: u64 = 22 * 1024 * 1024 * 1024;
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -136,6 +138,47 @@ pub fn artifact_path(artifact_dir: &Path, request_id: RequestId) -> PathBuf {
     artifact_dir.join(format!("{request_id}.{ARTIFACT_KIND}"))
 }
 
+/// Build an import manifest from a files-only upload without modifying it.
+pub fn inspect_archive(
+    artifact_dir: &Path,
+    artifact_owner_uid: u32,
+    request_id: RequestId,
+) -> Result<Manifest, Error> {
+    let path = artifact_path(artifact_dir, request_id);
+    let mut file = open_artifact(&path, artifact_owner_uid)?;
+    if file.metadata().map_err(Error::Io)?.len() > MAX_COMPRESSED_INSPECTION_BYTES {
+        return Err(Error::CompressedArchiveOverLimit);
+    }
+    let (bytes, sha256) =
+        sha256_reader((&mut file).take(MAX_COMPRESSED_INSPECTION_BYTES + 1)).map_err(Error::Io)?;
+    if bytes > MAX_COMPRESSED_INSPECTION_BYTES {
+        return Err(Error::CompressedArchiveOverLimit);
+    }
+    file.rewind().map_err(Error::Io)?;
+    let (max_entries, max_file_bytes) = limits();
+    let (summary, _) = tar_extract::scan(
+        GzDecoder::new(io::BufReader::new(file)),
+        Limits {
+            max_entries,
+            max_file_bytes,
+        },
+        &[],
+    )
+    .map_err(Error::Extract)?;
+    Ok(Manifest {
+        schema_version: MANIFEST_SCHEMA_VERSION,
+        export_id: request_id.to_string(),
+        archive: crate::wordpress_migrate_export::ArtifactInfo {
+            file: super::ARCHIVE_FILE.into(),
+            bytes,
+            sha256,
+        },
+        entries: summary.entries,
+        content_bytes: summary.file_bytes,
+        created_at_unix_secs: unix_now_secs(),
+    })
+}
+
 pub fn execute(ctx: &Context<'_>, req: &Request) -> Result<ImportResult, Error> {
     let manifest = &req.manifest;
     let (max_entries, max_bytes) = limits();
@@ -210,18 +253,8 @@ fn verify_artifact(
     sha256: &str,
     bytes: u64,
 ) -> Result<fs::File, Error> {
-    let mut file = fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(path)
-        .map_err(|_| Error::ArtifactMismatch)?;
-    let meta = file.metadata().map_err(|_| Error::ArtifactMismatch)?;
-    if !meta.is_file()
-        || meta.uid() != ctx.artifact_owner_uid
-        || meta.nlink() != 1
-        || meta.mode() & 0o777 != 0o600
-        || meta.len() != bytes
-    {
+    let mut file = open_artifact(path, ctx.artifact_owner_uid)?;
+    if file.metadata().map_err(Error::Io)?.len() != bytes {
         return Err(Error::ArtifactMismatch);
     }
     let (total, digest) = sha256_reader(&mut file).map_err(|_| Error::ArtifactMismatch)?;
@@ -229,6 +262,23 @@ fn verify_artifact(
         return Err(Error::ArtifactMismatch);
     }
     file.rewind().map_err(Error::Io)?;
+    Ok(file)
+}
+
+fn open_artifact(path: &Path, owner_uid: u32) -> Result<fs::File, Error> {
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .map_err(|_| Error::ArtifactMismatch)?;
+    let meta = file.metadata().map_err(|_| Error::ArtifactMismatch)?;
+    if !meta.is_file()
+        || meta.uid() != owner_uid
+        || meta.nlink() != 1
+        || meta.mode() & 0o777 != 0o600
+    {
+        return Err(Error::ArtifactMismatch);
+    }
     Ok(file)
 }
 
@@ -602,6 +652,37 @@ mod tests {
         fn read(&self, relative: &str) -> Option<String> {
             fs::read_to_string(self.site().join(relative)).ok()
         }
+    }
+
+    #[test]
+    fn a_files_only_archive_yields_a_manifest_that_can_be_imported() {
+        let fx = Fixture::new();
+        fx.existing_site();
+        let upload = fx.stage(ID, |_| {});
+        let id = RequestId::parse(ID).unwrap();
+        let manifest = inspect_archive(&fx.artifacts, fx.uid, id).unwrap();
+        assert_eq!(manifest.archive, upload.archive);
+        assert_eq!(manifest.export_id, ID);
+        assert!(manifest.entries >= 4);
+        assert!(manifest.content_bytes >= 18);
+        assert!(artifact_path(&fx.artifacts, id).is_file());
+        assert_eq!(fx.read("index.php").as_deref(), Some("<?php echo 'old';"));
+        execute(&fx.ctx(), &fx.request(&manifest, ID, None)).unwrap();
+        assert_eq!(fx.read("index.php").as_deref(), Some("<?php echo 'new';"));
+    }
+
+    #[test]
+    fn inspection_refuses_unsafe_entries_and_never_consumes_the_upload() {
+        let fx = Fixture::new();
+        fx.stage(ID, |src| {
+            symlink("/etc/passwd", src.join("outside")).unwrap()
+        });
+        let id = RequestId::parse(ID).unwrap();
+        assert!(matches!(
+            inspect_archive(&fx.artifacts, fx.uid, id),
+            Err(Error::Extract(ExtractError::Unsafe(_)))
+        ));
+        assert!(artifact_path(&fx.artifacts, id).is_file());
     }
 
     #[test]
