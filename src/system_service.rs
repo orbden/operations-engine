@@ -37,7 +37,6 @@ use crate::{
     },
 };
 use std::{
-    io,
     path::Path,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -193,7 +192,7 @@ impl Error {
             ),
             Self::SystemdRequired => (
                 ErrorCode::UnsupportedPlatform,
-                "starting or restarting host services requires systemd as the running init".into(),
+                crate::systemd::SERVICE_REQUIRED.into(),
             ),
             Self::Preflight(preflight::Error::Lock(_)) => (
                 ErrorCode::Conflict,
@@ -256,11 +255,10 @@ fn rel(path: &str) -> SiteRelativePath {
 }
 
 fn require_systemd(run_dir: &Path) -> Result<(), Error> {
-    match run_dir.metadata() {
-        Ok(metadata) if metadata.is_dir() => Ok(()),
-        Ok(_) => Err(Error::SystemdRequired),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Err(Error::SystemdRequired),
-        Err(error) => Err(Error::Io(error)),
+    if crate::systemd::is_running(run_dir).map_err(Error::Io)? {
+        Ok(())
+    } else {
+        Err(Error::SystemdRequired)
     }
 }
 

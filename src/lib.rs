@@ -170,6 +170,7 @@ pub mod system_updates_apply;
 pub mod system_updates_check;
 #[cfg(unix)]
 pub mod system_updates_status;
+mod systemd;
 pub mod tar_extract;
 #[cfg(test)]
 pub(crate) mod test_support;

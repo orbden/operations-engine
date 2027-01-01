@@ -5,7 +5,7 @@
 //! treated an undetected OS as Debian, and mixed packages with any Docker
 //! that was already there.
 //!
-//! - Only the releases in [`SUPPORTED`] on amd64/arm64 are accepted.
+//! - Only the releases in [`SUPPORTED`] on amd64/arm64 with running systemd are accepted.
 //!   Anything else is refused by name, never defaulted.
 //! - Docker's signing key is compiled in ([`DOCKER_KEYRING`], fingerprint
 //!   `9DC8 5822 9FC7 DD38 854A  E2D8 8D81 803C 0EBF CD88`) and must hash to
@@ -31,7 +31,8 @@ use crate::{
         self, CancellationToken, ProcessLimits, ProcessOutput, ProcessRequest, ProcessTermination,
         SubprocessDiagnostics,
     },
-    site::SiteRelativePath,
+    site::{SiteRelativePath, TrustedRoot},
+    systemd,
     transaction::{
         IdempotencyKey, RequestId,
         audit::{self, AuditRecord},
@@ -171,10 +172,11 @@ pub struct Tools<'a> {
 pub struct Context<'a> {
     pub engine_state: &'a ManagedRoot,
     pub os_release: &'a Path,
-    /// Opened on [`KEYRINGS_DIR`]; only its [`KEYRING_NAME`] is written.
-    pub keyrings_dir: &'a ManagedRoot,
-    /// Opened on [`SOURCES_DIR`]; only its [`SOURCE_NAME`] is written.
-    pub sources_dir: &'a ManagedRoot,
+    pub systemd_run_dir: &'a Path,
+    /// Only [`KEYRING_NAME`] is written here.
+    pub keyrings_dir: &'a Path,
+    /// Only [`SOURCE_NAME`] is written here.
+    pub sources_dir: &'a Path,
     pub sources_list: &'a Path,
     pub unowned_binaries: &'a [&'a Path],
     pub cli_binaries: &'a [&'a Path],
@@ -190,6 +192,7 @@ pub enum Error {
     ReplayInProgress,
     Cancelled,
     UnsupportedHost(String),
+    SystemdRequired,
     ForeignDocker(Vec<String>),
     ForeignRepository(Vec<String>),
     /// An engine-managed path holds content this engine did not write.
@@ -235,6 +238,10 @@ impl Error {
                     "Docker can only be installed on Debian 12/13 or Ubuntu 22.04/24.04 \
                      (amd64/arm64); this host is {detail}"
                 ),
+            ),
+            Self::SystemdRequired => (
+                ErrorCode::UnsupportedPlatform,
+                systemd::INSTALL_REQUIRED.into(),
             ),
             Self::ForeignDocker(found) => (
                 ErrorCode::Conflict,
@@ -581,17 +588,17 @@ fn mentions_repository(contents: &[u8]) -> bool {
 
 /// Every active apt source, other than the engine's own, that already
 /// points at Docker's repository.
-fn foreign_repositories(ctx: &Context<'_>) -> Result<Vec<String>, Error> {
+fn foreign_repositories(sources_list: &Path, sources: &ManagedRoot) -> Result<Vec<String>, Error> {
     let mut found = Vec::new();
-    match std::fs::read(ctx.sources_list) {
+    match std::fs::read(sources_list) {
         Ok(contents) if mentions_repository(&contents) => {
-            found.push(ctx.sources_list.display().to_string());
+            found.push(sources_list.display().to_string());
         }
         Ok(_) => {}
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
         Err(error) => return Err(Error::Io(error)),
     }
-    let mut names = ctx.sources_dir.file_names().map_err(Error::Io)?;
+    let mut names = sources.file_names().map_err(Error::Io)?;
     names.sort();
     for name in names {
         if name == SOURCE_NAME || !(name.ends_with(".list") || name.ends_with(".sources")) {
@@ -599,7 +606,7 @@ fn foreign_repositories(ctx: &Context<'_>) -> Result<Vec<String>, Error> {
         }
         let path = SiteRelativePath::parse(name.as_str())
             .map_err(|_| Error::Io(io::Error::other("unexpected apt source file name")))?;
-        let contents = ctx.sources_dir.read_bytes(&path).map_err(Error::Io)?;
+        let contents = sources.read_bytes(&path).map_err(Error::Io)?;
         if mentions_repository(&contents) {
             found.push(format!("{SOURCES_DIR}/{name}"));
         }
@@ -634,17 +641,37 @@ struct Written {
     source: bool,
 }
 
-fn remove_written(ctx: &Context<'_>, written: &Written) -> Result<(), Error> {
+struct Repository {
+    keyrings: ManagedRoot,
+    sources: ManagedRoot,
+}
+
+impl Repository {
+    fn open(ctx: &Context<'_>) -> Result<Self, Error> {
+        let open = |path: &Path| {
+            let root = TrustedRoot::parse(path)
+                .map_err(|_| io::Error::other("invalid apt configuration directory"))?;
+            std::fs::create_dir_all(path)?;
+            ManagedRoot::open(&root)
+        };
+        Ok(Self {
+            keyrings: open(ctx.keyrings_dir).map_err(Error::Io)?,
+            sources: open(ctx.sources_dir).map_err(Error::Io)?,
+        })
+    }
+}
+
+fn remove_written(repository: &Repository, written: &Written) -> Result<(), Error> {
     let mut ok = true;
     if written.source {
-        ok &= ctx
-            .sources_dir
+        ok &= repository
+            .sources
             .remove_file(&SiteRelativePath::parse(SOURCE_NAME).unwrap())
             .is_ok();
     }
     if written.keyring {
-        ok &= ctx
-            .keyrings_dir
+        ok &= repository
+            .keyrings
             .remove_file(&SiteRelativePath::parse(KEYRING_NAME).unwrap())
             .is_ok();
     }
@@ -734,17 +761,18 @@ fn install_fresh(
     let keyring_path = SiteRelativePath::parse(KEYRING_NAME).unwrap();
     let source_path = SiteRelativePath::parse(SOURCE_NAME).unwrap();
     let source = source_contents(host);
-    let keyring_state = existing(ctx.keyrings_dir, &keyring_path, ctx.keyring)?;
+    let repository = Repository::open(ctx)?;
+    let keyring_state = existing(&repository.keyrings, &keyring_path, ctx.keyring)?;
     if matches!(keyring_state, Existing::Differs) {
         return Err(Error::UnmanagedFile("/etc/apt/keyrings/docker.asc"));
     }
-    let source_state = existing(ctx.sources_dir, &source_path, source.as_bytes())?;
+    let source_state = existing(&repository.sources, &source_path, source.as_bytes())?;
     if matches!(source_state, Existing::Differs) {
         return Err(Error::UnmanagedFile(
             "/etc/apt/sources.list.d/docker.sources",
         ));
     }
-    let foreign = foreign_repositories(ctx)?;
+    let foreign = foreign_repositories(ctx.sources_list, &repository.sources)?;
     if !foreign.is_empty() {
         return Err(Error::ForeignRepository(foreign));
     }
@@ -763,21 +791,21 @@ fn install_fresh(
     let mut written = Written::default();
     if matches!(keyring_state, Existing::Missing) {
         written.keyring = true;
-        if let Err(error) = write_public(ctx.keyrings_dir, &keyring_path, ctx.keyring) {
-            remove_written(ctx, &written)?;
+        if let Err(error) = write_public(&repository.keyrings, &keyring_path, ctx.keyring) {
+            remove_written(&repository, &written)?;
             return Err(Error::Write(error));
         }
     }
     if matches!(source_state, Existing::Missing) {
         written.source = true;
-        if let Err(error) = write_public(ctx.sources_dir, &source_path, source.as_bytes()) {
-            remove_written(ctx, &written)?;
+        if let Err(error) = write_public(&repository.sources, &source_path, source.as_bytes()) {
+            remove_written(&repository, &written)?;
             return Err(Error::Write(error));
         }
     }
 
     if let Err(error) = apt_checked(ctx, Stage::Refresh, &["update"], cancel) {
-        remove_written(ctx, &written)?;
+        remove_written(&repository, &written)?;
         return Err(error);
     }
     let output = apt(ctx, Stage::Install, &install_args(), cancel)?;
@@ -787,7 +815,7 @@ fn install_fresh(
     let diagnostics = SubprocessDiagnostics::from_output(ctx.tools.apt_get, &output);
     match inspect(ctx, cancel) {
         Ok(Inventory::Absent) => {
-            remove_written(ctx, &written)?;
+            remove_written(&repository, &written)?;
             Err(Error::Rejected(Stage::Install, diagnostics))
         }
         _ => Err(Error::PartialInstall(diagnostics)),
@@ -802,13 +830,14 @@ fn finish_partial(
     pre_commit: PreCommit,
     cancel: &CancellationToken,
 ) -> Result<(), Error> {
+    let repository = Repository::open(ctx)?;
     let keyring = existing(
-        ctx.keyrings_dir,
+        &repository.keyrings,
         &SiteRelativePath::parse(KEYRING_NAME).unwrap(),
         ctx.keyring,
     )?;
     let source = existing(
-        ctx.sources_dir,
+        &repository.sources,
         &SiteRelativePath::parse(SOURCE_NAME).unwrap(),
         source_contents(host).as_bytes(),
     )?;
@@ -836,6 +865,9 @@ fn install(
     cancel: &CancellationToken,
 ) -> Result<InstallResult, Error> {
     let host = detect(ctx, cancel)?;
+    if !systemd::is_running(ctx.systemd_run_dir).map_err(Error::Io)? {
+        return Err(Error::SystemdRequired);
+    }
     let installed = match inspect(ctx, cancel)? {
         Inventory::Complete => {
             pre_commit.check().map_err(|_| Error::Cancelled)?;
@@ -1003,7 +1035,7 @@ mod tests {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let dir = tempfile::tempdir().unwrap();
             let root = dir.path();
-            for child in ["state", "keyrings", "sources", "pkgs", "bin"] {
+            for child in ["state", "keyrings", "sources", "pkgs", "bin", "systemd"] {
                 fs::create_dir(root.join(child)).unwrap();
             }
             fs::write(root.join("os-release"), NOBLE).unwrap();
@@ -1111,8 +1143,6 @@ case "$1" in info) echo 28.5.0 ;; compose) echo 2.39.4 ;; esac
             keyring: &[u8],
         ) -> Result<InstallResult, Error> {
             let state = managed(&self.path("state"));
-            let keyrings = managed(&self.path("keyrings"));
-            let sources = managed(&self.path("sources"));
             let tool = |name: &str| self.path(&format!("bin/{name}")).display().to_string();
             let (apt_get, dpkg, dpkg_query, systemctl, docker) = (
                 tool("apt-get"),
@@ -1128,8 +1158,9 @@ case "$1" in info) echo 28.5.0 ;; compose) echo 2.39.4 ;; esac
             let ctx = Context {
                 engine_state: &state,
                 os_release: &os_release,
-                keyrings_dir: &keyrings,
-                sources_dir: &sources,
+                systemd_run_dir: &self.path("systemd"),
+                keyrings_dir: &self.path("keyrings"),
+                sources_dir: &self.path("sources"),
                 sources_list: &sources_list,
                 unowned_binaries: &[&snap],
                 cli_binaries: &[&usr_bin],
@@ -1265,6 +1296,23 @@ case "$1" in info) echo 28.5.0 ;; compose) echo 2.39.4 ;; esac
         assert!(result.changed && result.started && !result.installed);
         assert!(!fx.calls().contains("apt-get"));
         assert_eq!(fx.repository_written(), (false, false));
+    }
+
+    #[test]
+    fn refuses_hosts_without_systemd_before_creating_apt_directories() {
+        let fixture = Fixture::new();
+        for path in ["systemd", "keyrings", "sources"] {
+            fs::remove_dir(fixture.path(path)).unwrap();
+        }
+        let run = |id| fixture.run_with(id, Some("install-docker"), DOCKER_KEYRING);
+        let (code, message) = run(ID).unwrap_err().protocol();
+        assert_eq!(code, ErrorCode::UnsupportedPlatform);
+        assert_eq!(message, systemd::INSTALL_REQUIRED);
+        fs::create_dir(fixture.path("systemd")).unwrap();
+        assert_eq!(run(ID_2).unwrap_err().protocol(), (code, message));
+        assert!(!fixture.path("keyrings").exists() && !fixture.path("sources").exists());
+        assert!(!fixture.calls().contains("apt-get"));
+        assert!(!fixture.calls().contains("systemctl"));
     }
 
     #[test]

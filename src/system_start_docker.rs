@@ -13,7 +13,10 @@ use crate::{
         state::{self, TransactionStatus},
     },
 };
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::{
+    path::Path,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
 
 pub const OPERATION: &str = "system.startDocker";
 
@@ -63,6 +66,7 @@ pub struct Context<'a> {
     pub engine_state: &'a ManagedRoot,
     pub start_program: &'a str,
     pub start_args: &'a [&'a str],
+    pub systemd_run_dir: Option<&'a Path>,
 }
 
 #[derive(Debug)]
@@ -70,6 +74,7 @@ pub enum Error {
     Io(std::io::Error),
     Preflight(preflight::Error),
     ReplayInProgress,
+    SystemdRequired,
     Run(Stage, process::ProcessRunError),
     Rejected(Stage, SubprocessDiagnostics),
     PostCommit { result: StartResult },
@@ -86,6 +91,10 @@ impl Error {
             Self::ReplayInProgress => (
                 ErrorCode::Conflict,
                 "the original request is still in progress".into(),
+            ),
+            Self::SystemdRequired => (
+                ErrorCode::UnsupportedPlatform,
+                crate::systemd::SERVICE_REQUIRED.into(),
             ),
             Self::Run(stage, error) => (process::spawn_error_code(error), stage.message().into()),
             Self::Rejected(stage, diagnostics) => (
@@ -108,6 +117,11 @@ impl Error {
 }
 
 fn run_start(ctx: &Context<'_>, cancel: &CancellationToken) -> Result<(), Error> {
+    if let Some(run_dir) = ctx.systemd_run_dir {
+        if !crate::systemd::is_running(run_dir).map_err(Error::Io)? {
+            return Err(Error::SystemdRequired);
+        }
+    }
     let output = process::run(
         &ProcessRequest::new(ctx.start_program).args(ctx.start_args),
         &ProcessLimits {
@@ -259,6 +273,26 @@ mod tests {
     }
 
     #[test]
+    fn requires_running_systemd_before_starting_the_linux_service() {
+        let (dir, program) = fixture(0);
+        let state = managed(dir.path());
+        let run_dir = dir.path().join("systemd");
+        let ctx = Context {
+            engine_state: &state,
+            start_program: &program,
+            start_args: &["start", "docker"],
+            systemd_run_dir: Some(&run_dir),
+        };
+        let req = Request::parse(ID, Some("start-docker")).unwrap();
+        let error = execute(&ctx, &req, &CancellationToken::default()).unwrap_err();
+        assert!(matches!(error, Error::SystemdRequired));
+        fs::create_dir(&run_dir).unwrap();
+        let replayed = execute(&ctx, &req, &CancellationToken::default()).unwrap_err();
+        assert_eq!(replayed.protocol(), error.protocol());
+        assert!(!dir.path().join("calls.log").exists());
+    }
+
+    #[test]
     fn starts_service_once_and_replays() {
         let (dir, program) = fixture(0);
         let state = managed(dir.path());
@@ -266,6 +300,7 @@ mod tests {
             engine_state: &state,
             start_program: &program,
             start_args: &["start", "docker"],
+            systemd_run_dir: None,
         };
         let req = Request::parse(ID, Some("start-docker")).unwrap();
         execute(&ctx, &req, &CancellationToken::default()).unwrap();
@@ -284,6 +319,7 @@ mod tests {
             engine_state: &state,
             start_program: &program,
             start_args: &["start", "docker"],
+            systemd_run_dir: None,
         };
         let req = Request::parse(ID, Some("start-docker")).unwrap();
         assert!(matches!(
