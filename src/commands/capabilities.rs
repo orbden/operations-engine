@@ -361,6 +361,7 @@ pub const OPERATIONS: &[&str] = &[
     "site.setErrorPages",
     "site.exportArchive",
     "site.importArchive",
+    "site.inspectArchive",
     "site.discardArchive",
     "site.reconcile",
     "site.recoverContent",

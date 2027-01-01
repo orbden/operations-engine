@@ -35,6 +35,23 @@ fn version_returns_protocol_envelope() {
 
 #[test]
 #[cfg(unix)]
+fn inspect_archive_reports_invalid_request_ids_as_protocol_errors() {
+    let output = Command::cargo_bin("ops-engine")
+        .unwrap()
+        .args(["site", "inspect-archive", "--request-id", "invalid"])
+        .assert()
+        .failure()
+        .get_output()
+        .stdout
+        .clone();
+    let response: Value = serde_json::from_slice(&output).unwrap();
+    assert_eq!(response["operation"], "site.inspectArchive");
+    assert_eq!(response["ok"], false);
+    assert_eq!(response["error"]["code"], "INVALID_INPUT");
+}
+
+#[test]
+#[cfg(unix)]
 fn backup_verify_local_reports_a_protocol_failure_for_a_missing_request() {
     let dir = tempfile::tempdir().unwrap();
     let output = Command::cargo_bin("ops-engine")
@@ -309,6 +326,7 @@ fn capabilities_describe_only_implemented_operations() {
             "site.setErrorPages",
             "site.exportArchive",
             "site.importArchive",
+            "site.inspectArchive",
             "site.discardArchive",
             "site.reconcile",
             "site.recoverContent",

@@ -2195,6 +2195,16 @@ operates on files and needs the same verified archive manifest as the default
 import. The result reports `preservedWordpressConfig`. A replay with a
 different preservation option returns `CONFLICT`.
 
+## `site.inspectArchive`
+
+`site inspect-archive --request-id <uuid>` reads the root-owned, `0600`,
+single-link regular file `<uuid>.site.tar.gz` in
+`/etc/operations-engine/staging`. It returns a `site.importArchive` manifest
+with the uploaded file's SHA-256, compressed size, entry count and total
+regular-file bytes. It scans the archive with the same path and size limits
+used for extraction and accepts up to 22 GiB of compressed input. It leaves the
+upload in place and needs no database dump, destination site or credentials.
+
 ## `site.inspectBackup`
 
 Reads a backup of a WordPress, Joomla, Drupal or Nextcloud site and says what it
