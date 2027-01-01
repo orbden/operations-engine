@@ -1254,6 +1254,7 @@ fn service(
         let ctx = svc::Context {
             engine_state: &state,
             systemctl_program: "systemctl",
+            systemd_run_dir: std::path::Path::new(crate::agent_systemd::RUN_DIR),
         };
         match svc::execute(&ctx, &request, &CancellationToken::default()) {
             Ok(v) | Err(svc::Error::PostCommit { result: v }) => {
@@ -1261,6 +1262,14 @@ fn service(
             }
             Err(e) => {
                 let (code, message) = e.protocol();
+                if code == ErrorCode::UnsupportedPlatform {
+                    return Ok(Response::failure_with_details(
+                        svc::OPERATION,
+                        code,
+                        &message,
+                        serde_json::json!({"reason": "systemdRequired"}),
+                    ));
+                }
                 Ok(Response::failure(svc::OPERATION, code, &message))
             }
         }

@@ -36,7 +36,11 @@ use crate::{
         state::{self, TransactionStatus},
     },
 };
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::{
+    io,
+    path::Path,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
 
 pub const OPERATION: &str = "system.service";
 const SCOPE: &str = "system-service";
@@ -164,6 +168,7 @@ pub struct ServiceResult {
 pub struct Context<'a> {
     pub engine_state: &'a ManagedRoot,
     pub systemctl_program: &'a str,
+    pub systemd_run_dir: &'a Path,
 }
 
 #[derive(Debug)]
@@ -171,6 +176,7 @@ pub enum Error {
     Io(std::io::Error),
     Preflight(preflight::Error),
     StackBusy,
+    SystemdRequired,
     ReplayInProgress,
     Run(Stage, process::ProcessRunError),
     Rejected(Stage, SubprocessDiagnostics),
@@ -184,6 +190,10 @@ impl Error {
             Self::StackBusy => (
                 ErrorCode::Conflict,
                 "another stack operation is in progress".into(),
+            ),
+            Self::SystemdRequired => (
+                ErrorCode::UnsupportedPlatform,
+                "starting or restarting host services requires systemd as the running init".into(),
             ),
             Self::Preflight(preflight::Error::Lock(_)) => (
                 ErrorCode::Conflict,
@@ -245,6 +255,15 @@ fn rel(path: &str) -> SiteRelativePath {
     SiteRelativePath::parse(path).expect("literal path is valid")
 }
 
+fn require_systemd(run_dir: &Path) -> Result<(), Error> {
+    match run_dir.metadata() {
+        Ok(metadata) if metadata.is_dir() => Ok(()),
+        Ok(_) => Err(Error::SystemdRequired),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Err(Error::SystemdRequired),
+        Err(error) => Err(Error::Io(error)),
+    }
+}
+
 pub fn execute(
     ctx: &Context<'_>,
     req: &Request,
@@ -287,22 +306,25 @@ pub fn execute(
     let audit_path = rel("audit/events.jsonl");
 
     let unit = req.unit.name();
-    let run = run_systemctl(
-        ctx,
-        Stage::Action,
-        &[req.action.verb(), unit],
-        ACTION_TIMEOUT,
-        cancel,
-    )
-    .and_then(|()| {
-        run_systemctl(
-            ctx,
-            Stage::Verify,
-            &["is-active", "--quiet", unit],
-            VERIFY_TIMEOUT,
-            cancel,
-        )
-    });
+    let run = require_systemd(ctx.systemd_run_dir)
+        .and_then(|()| {
+            run_systemctl(
+                ctx,
+                Stage::Action,
+                &[req.action.verb(), unit],
+                ACTION_TIMEOUT,
+                cancel,
+            )
+        })
+        .and_then(|()| {
+            run_systemctl(
+                ctx,
+                Stage::Verify,
+                &["is-active", "--quiet", unit],
+                VERIFY_TIMEOUT,
+                cancel,
+            )
+        });
     if let Err(error) = run {
         return Err(fail(&scope, &state_path, &audit_path, state, error));
     }
@@ -389,6 +411,7 @@ mod tests {
     struct Fixture {
         dir: tempfile::TempDir,
         program: String,
+        run_dir: std::path::PathBuf,
     }
 
     impl Fixture {
@@ -406,7 +429,21 @@ mod tests {
             .unwrap();
             fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
             let program = script.to_string_lossy().into_owned();
-            Self { dir, program }
+            let run_dir = dir.path().join("systemd");
+            fs::create_dir(&run_dir).unwrap();
+            Self {
+                dir,
+                program,
+                run_dir,
+            }
+        }
+
+        fn context<'a>(&'a self, state: &'a ManagedRoot) -> Context<'a> {
+            Context {
+                engine_state: state,
+                systemctl_program: &self.program,
+                systemd_run_dir: &self.run_dir,
+            }
         }
 
         fn state(&self) -> ManagedRoot {
@@ -479,13 +516,11 @@ mod tests {
         let _s = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         let f = Fixture::new(0, 0);
         let state = f.state();
-        let ctx = Context {
-            engine_state: &state,
-            systemctl_program: &f.program,
-        };
+        let ctx = f.context(&state);
         let req = request("netdata", "restart", ID);
         let first = execute(&ctx, &req, &CancellationToken::default()).unwrap();
         assert!(first.active);
+        fs::remove_dir(&f.run_dir).unwrap();
         execute(&ctx, &req, &CancellationToken::default()).unwrap();
         assert_eq!(f.calls(), "restart netdata\nis-active --quiet netdata\n");
     }
@@ -495,10 +530,7 @@ mod tests {
         let _s = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         let f = Fixture::new(0, 3);
         let state = f.state();
-        let ctx = Context {
-            engine_state: &state,
-            systemctl_program: &f.program,
-        };
+        let ctx = f.context(&state);
         let req = request("netdata", "start", ID);
         assert!(matches!(
             execute(&ctx, &req, &CancellationToken::default()),
@@ -515,10 +547,7 @@ mod tests {
         let _s = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         let f = Fixture::new(1, 0);
         let state = f.state();
-        let ctx = Context {
-            engine_state: &state,
-            systemctl_program: &f.program,
-        };
+        let ctx = f.context(&state);
         assert!(matches!(
             execute(
                 &ctx,
@@ -535,10 +564,7 @@ mod tests {
         let _s = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         let f = Fixture::new(0, 0);
         let state = f.state();
-        let ctx = Context {
-            engine_state: &state,
-            systemctl_program: &f.program,
-        };
+        let ctx = f.context(&state);
         let stack_scope = crate::stack_deploy::open_scope(&state).unwrap();
         let held =
             crate::stack_deploy::acquire_stack_lock(&stack_scope, RequestId::parse(ID2).unwrap())
@@ -567,5 +593,25 @@ mod tests {
         )
         .unwrap();
         assert!(f.calls().contains("start docker\n"));
+    }
+
+    #[test]
+    fn a_host_without_systemd_rejects_and_replays_both_service_actions() {
+        let f = Fixture::new(0, 0);
+        let state = f.state();
+        let ctx = f.context(&state);
+        fs::remove_dir(&f.run_dir).unwrap();
+
+        for req in [
+            request("docker", "start", ID),
+            request("netdata", "restart", ID2),
+        ] {
+            let error = execute(&ctx, &req, &CancellationToken::default()).unwrap_err();
+            assert!(matches!(error, Error::SystemdRequired));
+            let replayed = execute(&ctx, &req, &CancellationToken::default()).unwrap_err();
+            assert!(matches!(replayed, Error::Replayed { .. }));
+            assert_eq!(error.protocol(), replayed.protocol());
+        }
+        assert!(f.calls().is_empty());
     }
 }
