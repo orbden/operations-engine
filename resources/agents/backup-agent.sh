@@ -86,8 +86,13 @@ for job in jobs:
     remote_root = remote_dest + "/jobs/" + namespace
     remote_snapshot = remote_root + "/" + generation
     manifest = {"version": 2, "job_id": job_id, "job_type": job_type, "created": int(start_ts), "databases": [], "verified": True, "restore_verified": False}
+    source_fingerprint = None
     if recovery_point_id is not None:
         manifest["recovery_point_id"] = recovery_point_id
+        if job_type == "files":
+            source = (job.get("path") or "").rstrip("/") or "/"
+            source_fingerprint = hashlib.sha256(source.encode()).hexdigest()
+            manifest["source_fingerprint"] = source_fingerprint
     try:
         os.makedirs(payload_dir)
         if job_type == "db":
@@ -306,6 +311,8 @@ for job in jobs:
     }
     if recovery_point_id is not None:
         result["recovery_point_id"] = recovery_point_id
+    if source_fingerprint is not None:
+        result["source_fingerprint"] = source_fingerprint
     if status == "ok":
         result["snapshot_id"] = generation
     if error_msg:

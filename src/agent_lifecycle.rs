@@ -612,7 +612,7 @@ mod tests {
         ),
         (
             "backup-agent",
-            "704a9a3d687944fa2c55d7ccf1c0fe088cd6bf9df7dca95d578896900c4ac250",
+            "d7f1b4f07e28fd324f025caa4231910a655c8b724b0f9b7bb93f44273f7a4c33",
         ),
         (
             "bruteforce-guard",
