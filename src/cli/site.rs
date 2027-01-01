@@ -66,6 +66,22 @@ pub enum SiteCommand {
         #[arg(long = "request-id")]
         request_id: String,
     },
+    /// Delete a managed site's routing and runtime, with optional content removal.
+    Delete {
+        #[arg(long)]
+        request_file: PathBuf,
+        #[arg(long)]
+        request_id: String,
+        #[arg(long)]
+        idempotency_key: String,
+    },
+    /// Finish an interrupted deletion using its original server-side plan.
+    ResumeDelete {
+        #[arg(long)]
+        domain: String,
+        #[arg(long)]
+        request_id: String,
+    },
     /// Deploy a resolved Git revision for one site.
     Deploy {
         #[arg(long = "site-id")]
@@ -467,6 +483,8 @@ impl SiteCommand {
             Self::RecoverStatic { .. } => "site.recoverStatic",
             Self::Create { .. } => "site.create",
             Self::RecoverCreate { .. } => "site.recoverCreate",
+            Self::Delete { .. } => "site.delete",
+            Self::ResumeDelete { .. } => "site.resumeDelete",
             Self::RecoverDeployment { .. } => "site.recoverDeployment",
             Self::Deploy { .. } => "site.deploy",
             Self::Rollback { .. } => "site.rollback",

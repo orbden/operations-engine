@@ -47,21 +47,28 @@ pub fn stop_idle_runtime(
         STOP_OPERATION,
         req.request_id,
         req.idempotency_key.as_ref(),
-        || {
-            let service = runtime_service(&req.runtime_id);
-            let site_configs = count_site_configs(ctx.runtime_root, &req.runtime_id)?;
-            if site_configs == 0 {
-                compose(ctx, Stage::Stop, &["stop", &service], STOP_TIMEOUT, cancel)?;
-            }
-            Ok(StopResult {
-                runtime_id: req.runtime_id.as_str().to_owned(),
-                service,
-                stopped: site_configs == 0,
-                site_configs,
-                completed_at_unix_secs: unix_now_secs(),
-            })
-        },
+        || stop_idle_runtime_locked(ctx, req, cancel),
     )
+}
+
+/// Caller holds the WCP stack lock.
+pub(crate) fn stop_idle_runtime_locked(
+    ctx: &Context<'_>,
+    req: &StopRequest,
+    cancel: &CancellationToken,
+) -> Result<StopResult, Error> {
+    let service = runtime_service(&req.runtime_id);
+    let site_configs = count_site_configs(ctx.runtime_root, &req.runtime_id)?;
+    if site_configs == 0 {
+        compose(ctx, Stage::Stop, &["stop", &service], STOP_TIMEOUT, cancel)?;
+    }
+    Ok(StopResult {
+        runtime_id: req.runtime_id.as_str().to_owned(),
+        service,
+        stopped: site_configs == 0,
+        site_configs,
+        completed_at_unix_secs: unix_now_secs(),
+    })
 }
 
 pub fn ensure_runtime(

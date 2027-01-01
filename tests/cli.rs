@@ -116,6 +116,8 @@ fn capabilities_describe_only_implemented_operations() {
             "site.recoverDeployment",
             "site.create",
             "site.recoverCreate",
+            "site.delete",
+            "site.resumeDelete",
             "site.publishStatic",
             "site.staticStatus",
             "site.recoverStatic",

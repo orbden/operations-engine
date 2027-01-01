@@ -1033,58 +1033,62 @@ pub fn release(
         RELEASE_OPERATION,
         req.request_id,
         req.idempotency_key.as_ref(),
-        |_| {
-            let runtime = ManagedRoot::open(ctx.runtime_root).map_err(Error::Io)?;
-            let record = read_record(&runtime, &req.runtime_id, &req.domain)?;
-            let os_user = record
-                .as_ref()
-                .map(|record| record.os_user.clone())
-                .or_else(|| req.remove_user.then(|| derived_user(&req.domain)));
-            let mut user_removed = false;
-            let mut user_retained = false;
-
-            if req.remove_user {
-                let services = ManagedRoot::open(ctx.site_services_root).map_err(Error::Io)?;
-                let service = rel(&format!("{}/{}", req.runtime_id, req.domain));
-                if services.exists(&service) {
-                    return Err(Error::ServiceStillPresent);
-                }
-                let name = os_user.as_deref().expect("set when remove_user is true");
-                let shared = all_records(&runtime)?.iter().any(|(pool, domain, other)| {
-                    other.os_user == name
-                        && !(pool == req.runtime_id.as_str() && domain == req.domain.as_str())
-                });
-                if shared {
-                    user_retained = true;
-                } else if let Some((uid, gid)) = lookup_user(ctx, name)? {
-                    if !valid_managed_user(name)
-                        || uid < MIN_SITE_IDENTITY
-                        || gid < MIN_SITE_IDENTITY
-                    {
-                        return Err(Error::Conflict(
-                            "the account is not a managed site identity",
-                        ));
-                    }
-                    delete_account(ctx, name, cancel)?;
-                    user_removed = true;
-                }
-            }
-
-            // The record goes last: until the account is really gone a repeat
-            // still knows which account to remove (a renamed site's account
-            // is not named after its current domain).
-            let record_removed = remove_record(&runtime, &req.runtime_id, &req.domain)?;
-            Ok(ReleaseResult {
-                runtime_id: req.runtime_id.as_str().to_owned(),
-                domain: req.domain.as_str().to_owned(),
-                os_user,
-                record_removed,
-                user_removed,
-                user_retained,
-                completed_at_unix_secs: unix_now_secs(),
-            })
-        },
+        |_| release_locked(ctx, req, cancel),
     )
+}
+
+/// Caller holds the WCP stack lock.
+pub(crate) fn release_locked(
+    ctx: &Context<'_>,
+    req: &ReleaseRequest,
+    cancel: &CancellationToken,
+) -> Result<ReleaseResult, Error> {
+    let runtime = ManagedRoot::open(ctx.runtime_root).map_err(Error::Io)?;
+    let record = read_record(&runtime, &req.runtime_id, &req.domain)?;
+    let os_user = record
+        .as_ref()
+        .map(|record| record.os_user.clone())
+        .or_else(|| req.remove_user.then(|| derived_user(&req.domain)));
+    let mut user_removed = false;
+    let mut user_retained = false;
+
+    if req.remove_user {
+        let services = ManagedRoot::open(ctx.site_services_root).map_err(Error::Io)?;
+        let service = rel(&format!("{}/{}", req.runtime_id, req.domain));
+        if services.exists(&service) {
+            return Err(Error::ServiceStillPresent);
+        }
+        let name = os_user.as_deref().expect("set when remove_user is true");
+        let shared = all_records(&runtime)?.iter().any(|(pool, domain, other)| {
+            other.os_user == name
+                && !(pool == req.runtime_id.as_str() && domain == req.domain.as_str())
+        });
+        if shared {
+            user_retained = true;
+        } else if let Some((uid, gid)) = lookup_user(ctx, name)? {
+            if !valid_managed_user(name) || uid < MIN_SITE_IDENTITY || gid < MIN_SITE_IDENTITY {
+                return Err(Error::Conflict(
+                    "the account is not a managed site identity",
+                ));
+            }
+            delete_account(ctx, name, cancel)?;
+            user_removed = true;
+        }
+    }
+
+    // The record goes last: until the account is really gone a repeat
+    // still knows which account to remove (a renamed site's account
+    // is not named after its current domain).
+    let record_removed = remove_record(&runtime, &req.runtime_id, &req.domain)?;
+    Ok(ReleaseResult {
+        runtime_id: req.runtime_id.as_str().to_owned(),
+        domain: req.domain.as_str().to_owned(),
+        os_user,
+        record_removed,
+        user_removed,
+        user_retained,
+        completed_at_unix_secs: unix_now_secs(),
+    })
 }
 
 /// Changes only the document root and project root of an existing record.

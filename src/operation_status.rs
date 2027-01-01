@@ -690,6 +690,8 @@ pub fn incomplete(
                                 Some("backup.probeRemoteWrite")
                             } else if crate::backup_deploy::recover::available(&dir, &record) {
                                 Some("backup.recoverConfig")
+                            } else if crate::site_delete::available(&dir, &record) {
+                                Some(crate::site_delete::RESUME_OPERATION)
                             } else {
                                 None
                             },
@@ -807,6 +809,8 @@ fn recovery_action(
         Some("db.recoverRestore")
     } else if crate::site_create::available(scope, record) {
         Some("site.recoverCreate")
+    } else if crate::site_delete::available(scope, record) {
+        Some(crate::site_delete::RESUME_OPERATION)
     } else {
         None
     }

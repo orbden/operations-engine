@@ -344,62 +344,69 @@ pub fn remove_site_service(
         REMOVE_SITE_SERVICE_OPERATION,
         req.request_id,
         req.idempotency_key.as_ref(),
-        || {
-            let root = ManagedRoot::open(ctx.site_services_root).map_err(Error::Io)?;
-            let dir_rel = service_rel(&req.runtime_id, &req.domain, "");
-            let result = |removed, pool_running| RemoveSiteServiceResult {
-                runtime_id: req.runtime_id.as_str().to_owned(),
-                domain: req.domain.as_str().to_owned(),
-                removed,
-                pool_running,
-                completed_at_unix_secs: unix_now_secs(),
-            };
-            if !root.exists(&dir_rel) {
-                return Ok(result(false, false));
-            }
-
-            if let Some(expected) = &req.expected_files {
-                for (path, content) in expected {
-                    match root.read_to_string(path) {
-                        Ok(actual) if actual == *content => {}
-                        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                        _ => return Err(Error::HashMismatch),
-                    }
-                }
-            }
-            let service = runtime_service(&req.runtime_id);
-            let running = !compose(
-                ctx,
-                Stage::Probe,
-                &["ps", "-q", &service],
-                PROBE_TIMEOUT,
-                cancel,
-            )?
-            .trim()
-            .is_empty();
-            let cdir = container_dir(&req.domain);
-            if running {
-                let stop = compose(
-                    ctx,
-                    Stage::StopService,
-                    &["exec", "-T", &service, "s6-svc", "-d", &cdir],
-                    SIGNAL_TIMEOUT,
-                    cancel,
-                );
-                // A directory written but never picked up by the scanner (a
-                // rolled-back preparation) has no supervisor and nothing to
-                // stop; any other failure keeps the service in place.
-                if let Err(error) = stop {
-                    if !has_no_supervisor(ctx, &service, &cdir, cancel) {
-                        return Err(error);
-                    }
-                }
-            }
-            root.remove_dir_all(&dir_rel).map_err(Error::Io)?;
-            if running {
-                scan_services(ctx, &req.runtime_id, cancel)?;
-            }
-            Ok(result(true, running))
-        },
+        || remove_site_service_locked(ctx, req, cancel),
     )
+}
+
+/// Caller holds the WCP stack lock.
+pub(crate) fn remove_site_service_locked(
+    ctx: &Context<'_>,
+    req: &RemoveSiteServiceRequest,
+    cancel: &CancellationToken,
+) -> Result<RemoveSiteServiceResult, Error> {
+    let root = ManagedRoot::open(ctx.site_services_root).map_err(Error::Io)?;
+    let dir_rel = service_rel(&req.runtime_id, &req.domain, "");
+    let result = |removed, pool_running| RemoveSiteServiceResult {
+        runtime_id: req.runtime_id.as_str().to_owned(),
+        domain: req.domain.as_str().to_owned(),
+        removed,
+        pool_running,
+        completed_at_unix_secs: unix_now_secs(),
+    };
+    if !root.exists(&dir_rel) {
+        return Ok(result(false, false));
+    }
+
+    if let Some(expected) = &req.expected_files {
+        for (path, content) in expected {
+            match root.read_to_string(path) {
+                Ok(actual) if actual == *content => {}
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                _ => return Err(Error::HashMismatch),
+            }
+        }
+    }
+    let service = runtime_service(&req.runtime_id);
+    let running = !compose(
+        ctx,
+        Stage::Probe,
+        &["ps", "-q", &service],
+        PROBE_TIMEOUT,
+        cancel,
+    )?
+    .trim()
+    .is_empty();
+    let cdir = container_dir(&req.domain);
+    if running {
+        let stop = compose(
+            ctx,
+            Stage::StopService,
+            &["exec", "-T", &service, "s6-svc", "-d", &cdir],
+            SIGNAL_TIMEOUT,
+            cancel,
+        );
+        // A directory written but never picked up by the scanner (a
+        // rolled-back preparation) has no supervisor and nothing to
+        // stop; any other failure keeps the service in place.
+        if let Err(error) = stop {
+            if !has_no_supervisor(ctx, &service, &cdir, cancel) {
+                return Err(error);
+            }
+        }
+    }
+    root.remove_dir_all(&dir_rel).map_err(Error::Io)?;
+    if running {
+        scan_services(ctx, &req.runtime_id, cancel)?;
+    }
+    Ok(result(true, running))
 }

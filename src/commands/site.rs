@@ -32,6 +32,12 @@ pub fn run(command: SiteCommand) -> Result<Response, ResponseBuildError> {
             idempotency_key,
         } => create_site(&request_file, &request_id, &idempotency_key),
         SiteCommand::RecoverCreate { domain, request_id } => recover_create(&domain, &request_id),
+        SiteCommand::Delete {
+            request_file,
+            request_id,
+            idempotency_key,
+        } => delete_site(&request_file, &request_id, &idempotency_key),
+        SiteCommand::ResumeDelete { domain, request_id } => resume_delete(&domain, &request_id),
         SiteCommand::List => list(),
         SiteCommand::AdminUsers { request_file } => {
             crate::commands::site_admin::users(&request_file)
@@ -2110,6 +2116,78 @@ fn recover_create(domain: &str, request_id: &str) -> Result<Response, ResponseBu
             "site.recoverCreate",
             ErrorCode::UnsupportedPlatform,
             "site.recoverCreate requires Unix",
+        ))
+    }
+}
+
+fn delete_site(
+    path: &std::path::Path,
+    request_id: &str,
+    key: &str,
+) -> Result<Response, ResponseBuildError> {
+    const OPERATION: &str = "site.delete";
+    #[cfg(unix)]
+    {
+        let parse = || {
+            let json =
+                crate::commands::read_root_owned_content_file_bounded(path, 16 * 1024).ok()?;
+            let plan: crate::site_delete::Plan = serde_json::from_str(&json).ok()?;
+            let id = crate::transaction::RequestId::parse(request_id).ok()?;
+            let key = crate::transaction::IdempotencyKey::parse(key).ok()?;
+            Some((plan, id, key))
+        };
+        let Some((plan, id, key)) = parse() else {
+            return Ok(Response::failure(
+                OPERATION,
+                ErrorCode::InvalidInput,
+                "invalid root-owned site deletion request",
+            ));
+        };
+        match with_host_backend(OPERATION, |state, backend| {
+            Ok(crate::site_delete::execute(state, backend, plan, id, &key))
+        }) {
+            Err(response) => Ok(response),
+            Ok(Ok(result)) => Response::success(OPERATION, result),
+            Ok(Err(error)) => Ok(Response::failure(OPERATION, error.code, &error.message)),
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (path, request_id, key);
+        Ok(Response::failure(
+            OPERATION,
+            ErrorCode::UnsupportedPlatform,
+            "site.delete requires Unix",
+        ))
+    }
+}
+
+fn resume_delete(domain: &str, request_id: &str) -> Result<Response, ResponseBuildError> {
+    const OPERATION: &str = "site.resumeDelete";
+    #[cfg(unix)]
+    {
+        let Ok(id) = crate::transaction::RequestId::parse(request_id) else {
+            return Ok(Response::failure(
+                OPERATION,
+                ErrorCode::InvalidInput,
+                "invalid request identity",
+            ));
+        };
+        match with_host_backend(OPERATION, |state, backend| {
+            Ok(crate::site_delete::resume(state, backend, domain, id))
+        }) {
+            Err(response) => Ok(response),
+            Ok(Ok(result)) => Response::success(OPERATION, result),
+            Ok(Err(error)) => Ok(Response::failure(OPERATION, error.code, &error.message)),
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (domain, request_id);
+        Ok(Response::failure(
+            OPERATION,
+            ErrorCode::UnsupportedPlatform,
+            "site.resumeDelete requires Unix",
         ))
     }
 }
