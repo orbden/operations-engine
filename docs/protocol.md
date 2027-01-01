@@ -2467,6 +2467,14 @@ returns the same outcome. Use a new request after correcting the host.
 
 The account must be in `/etc/passwd` (`NOT_FOUND` otherwise) and the `docker` group in `/etc/group` (`DEPENDENCY_UNAVAILABLE` otherwise); neither is created. `root` and a member are success with `changed: false`. The only subprocess is `usermod -aG docker NAME`, and the group file is read again before success is reported (`SUBPROCESS_FAILED` when the account is still not a member). Sessions opened earlier keep their old groups, so the client reconnects. The result is `{user, changed, completedAtUnixSecs}`. One lock and an audit record in the `system-docker-access` scope; an interrupted request can be repeated, because adding a member twice changes nothing. To undo: `gpasswd -d NAME docker`.
 
+## `system.setSshdHardening`
+
+`system set-sshd-hardening` validates the managed SSH drop-in and reloads the
+SSH service. Applying or removing the drop-in requires running systemd. The
+Engine records `UNSUPPORTED_PLATFORM` with `error.details =
+{"reason":"systemdRequired"}` before checking or changing SSH configuration
+if systemd is absent. Replay returns the original refusal.
+
 ## `system.installBasePackages`
 
 `system install-base-packages` installs whichever of a fixed list of apt packages

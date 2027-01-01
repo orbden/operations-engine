@@ -146,6 +146,7 @@ pub struct Context<'a> {
     pub main_config: &'a std::path::Path,
     pub sshd_program: &'a str,
     pub systemctl_program: &'a str,
+    pub systemd_run_dir: &'a std::path::Path,
 }
 
 #[derive(Debug)]
@@ -154,6 +155,7 @@ pub enum Error {
     Preflight(preflight::Error),
     ReplayInProgress,
     Cancelled,
+    SystemdRequired,
     /// `sshd_config` does not include `sshd_config.d`, so the drop-in would not
     /// be read.
     NotIncluded,
@@ -187,6 +189,10 @@ impl Error {
             Self::Cancelled => (
                 ErrorCode::Cancelled,
                 "cancelled before the SSH configuration was changed".into(),
+            ),
+            Self::SystemdRequired => (
+                ErrorCode::UnsupportedPlatform,
+                crate::systemd::SSH_RELOAD_REQUIRED.into(),
             ),
             Self::NotIncluded => (
                 ErrorCode::ConfigValidationFailed,
@@ -433,6 +439,9 @@ fn apply(
     req: &Request,
     cancel: &CancellationToken,
 ) -> Result<SshdHardeningResult, Error> {
+    if !crate::systemd::is_running(ctx.systemd_run_dir).map_err(Error::Io)? {
+        return Err(Error::SystemdRequired);
+    }
     let path = rel(DROP_IN);
     let wanted = req.content();
     if wanted.is_some() {
@@ -565,6 +574,7 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             fs::create_dir_all(dir.path().join("state")).unwrap();
             fs::create_dir_all(dir.path().join("conf.d")).unwrap();
+            fs::create_dir(dir.path().join("systemd")).unwrap();
             fs::write(dir.path().join("sshd_config"), include).unwrap();
             let me = Self { dir };
             me.script("sshd", &format!(
@@ -634,6 +644,7 @@ mod tests {
                     main_config: &main,
                     sshd_program: &sshd,
                     systemctl_program: &systemctl,
+                    systemd_run_dir: &self.dir.path().join("systemd"),
                 },
                 req,
                 &CancellationToken::default(),
@@ -643,6 +654,29 @@ mod tests {
 
     fn request(no_passwords: bool, root_keys_only: bool, id: &str) -> Request {
         Request::parse(no_passwords, root_keys_only, id, Some(&format!("key-{id}"))).unwrap()
+    }
+
+    #[test]
+    fn refuses_tightening_and_removal_without_systemd_before_touching_ssh() {
+        let fixture = Fixture::new("Include /etc/ssh/sshd_config.d/*.conf\n");
+        let run_dir = fixture.dir.path().join("systemd");
+        fs::remove_dir(&run_dir).unwrap();
+        let enable = request(true, false, ID);
+        let error = fixture.run(&enable).unwrap_err();
+        assert!(matches!(error, Error::SystemdRequired));
+        assert!(fixture.drop_in().is_none());
+
+        let previous = enable.content().unwrap();
+        fs::write(fixture.dir.path().join("conf.d").join(DROP_IN), &previous).unwrap();
+        let disable = request(false, false, "223e4567-e89b-12d3-a456-426614174000");
+        assert!(matches!(fixture.run(&disable), Err(Error::SystemdRequired)));
+        fs::create_dir(run_dir).unwrap();
+        assert_eq!(
+            fixture.run(&enable).unwrap_err().protocol(),
+            error.protocol()
+        );
+        assert_eq!(fixture.drop_in().as_deref(), Some(previous.as_str()));
+        assert!(fixture.calls().is_empty());
     }
 
     #[test]

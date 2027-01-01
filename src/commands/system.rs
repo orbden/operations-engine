@@ -16,7 +16,9 @@ fn host_service_failure(operation: &'static str, code: ErrorCode, message: &str)
     if code == ErrorCode::UnsupportedPlatform
         && matches!(
             message,
-            crate::systemd::SERVICE_REQUIRED | crate::systemd::INSTALL_REQUIRED
+            crate::systemd::SERVICE_REQUIRED
+                | crate::systemd::INSTALL_REQUIRED
+                | crate::systemd::SSH_RELOAD_REQUIRED
         )
     {
         Response::failure_with_details(
@@ -1325,12 +1327,13 @@ fn set_sshd_hardening(
             main_config: std::path::Path::new(op::SSHD_CONFIG),
             sshd_program: "sshd",
             systemctl_program: "systemctl",
+            systemd_run_dir: std::path::Path::new(crate::systemd::RUN_DIR),
         };
         match op::execute(&ctx, &request, &CancellationToken::default()) {
             Ok(v) | Err(op::Error::PostCommit { result: v }) => Response::success(op::OPERATION, v),
             Err(e) => {
                 let (code, message) = e.protocol();
-                Ok(Response::failure(op::OPERATION, code, &message))
+                Ok(host_service_failure(op::OPERATION, code, &message))
             }
         }
     }
