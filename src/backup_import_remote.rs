@@ -12,6 +12,7 @@ use crate::{
     transaction::{
         IdempotencyKey, RequestId,
         audit::{self, AuditRecord},
+        lock::SiteLockGuard,
         state::{self, TransactionStatus},
     },
 };
@@ -200,7 +201,7 @@ pub fn execute(
     let state_path =
         SiteRelativePath::parse(format!("transactions/{}.json", req.request_id)).unwrap();
     let audit_path = SiteRelativePath::parse("audit/events.jsonl").unwrap();
-    let result = download(ctx, req, cancel);
+    let result = download(ctx, req, &lock, cancel);
     let result = match result {
         Ok(value) => value,
         Err(error) => return Err(fail(&scope, &state_path, &audit_path, state, error)),
@@ -224,6 +225,7 @@ pub fn execute(
 fn download(
     ctx: &Context<'_>,
     req: &Request,
+    lock: &SiteLockGuard<'_>,
     cancel: &CancellationToken,
 ) -> Result<ImportResult, Error> {
     fs::create_dir_all(ctx.import_root).map_err(Error::Io)?;
@@ -245,23 +247,30 @@ fn download(
             "import path exists",
         )));
     }
-    let output = process::run(
-        &ProcessRequest::new(ctx.rclone_program).args([
-            "--config",
-            ctx.rclone_config.to_str().unwrap_or(RCLONE_CONFIG),
-            "copyto",
-            &req.remote_path,
-            partial
-                .to_str()
-                .ok_or_else(|| Error::Io(std::io::Error::other("invalid import path")))?,
-        ]),
-        &ProcessLimits {
-            timeout: Duration::from_secs(6 * 60 * 60),
-            max_stdout_bytes: 16 * 1024,
-            max_stderr_bytes: 16 * 1024,
-        },
-        cancel,
-    );
+    let copy = ProcessRequest::new(ctx.rclone_program).args([
+        "--config",
+        ctx.rclone_config.to_str().unwrap_or(RCLONE_CONFIG),
+        "copyto",
+        &req.remote_path,
+        partial
+            .to_str()
+            .ok_or_else(|| Error::Io(std::io::Error::other("invalid import path")))?,
+    ]);
+    let limits = ProcessLimits {
+        timeout: Duration::from_secs(6 * 60 * 60),
+        max_stdout_bytes: 16 * 1024,
+        max_stderr_bytes: 16 * 1024,
+    };
+    #[cfg(target_os = "linux")]
+    let output = {
+        use std::os::fd::AsFd;
+        process::run_with_transaction_lock(&copy, lock.as_fd(), &limits, cancel)
+    };
+    #[cfg(not(target_os = "linux"))]
+    let output = {
+        let _ = lock;
+        process::run(&copy, &limits, cancel)
+    };
     let output = match output {
         Ok(value) => value,
         Err(error) => {
@@ -420,6 +429,107 @@ mod tests {
         )
         .unwrap_err();
         assert!(matches!(error, Error::DigestMismatch));
+        assert_eq!(fs::read_dir(imports).unwrap().count(), 0);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn import_crash_child() {
+        let Some(fixture) = std::env::var_os("WCP_TEST_IMPORT_CRASH_FIXTURE") else {
+            return;
+        };
+        let fixture = std::path::PathBuf::from(fixture);
+        let state =
+            ManagedRoot::open(&crate::site::TrustedRoot::parse(fixture.join("state")).unwrap())
+                .unwrap();
+        let rclone = fixture.join("rclone.sh");
+        let context = Context {
+            engine_state: &state,
+            import_root: &fixture.join("imports"),
+            rclone_config: &fixture,
+            rclone_program: rclone.to_str().unwrap(),
+        };
+        let _ = execute(
+            &context,
+            &request("a".repeat(64)),
+            &CancellationToken::default(),
+        );
+        panic!("the parent test should kill this import while its downloader waits");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_crashed_import_cannot_write_after_discard() {
+        use crate::backup_recover;
+        use std::{os::unix::process::ExitStatusExt, time::Instant};
+
+        let (dir, state, imports, _) = fixture(
+            r#"#!/bin/sh
+printf '%s\n' "$$" > "$2/downloader.pid"
+attempts=0
+while [ ! -e "$2/resume-downloader" ]; do
+    attempts=$((attempts+1))
+    [ "$attempts" -lt 300 ] || exit 1
+    sleep .02
+done
+printf 'late bytes' > "$5"
+"#,
+        );
+        let mut engine = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "backup_import_remote::tests::import_crash_child"])
+            .env("WCP_TEST_IMPORT_CRASH_FIXTURE", dir.path())
+            .spawn()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let writer = loop {
+            let pid = fs::read_to_string(dir.path().join("downloader.pid"))
+                .ok()
+                .and_then(|value| value.trim().parse::<u32>().ok());
+            if pid.is_some() || Instant::now() >= deadline {
+                break pid;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        engine.kill().unwrap();
+        assert_eq!(engine.wait().unwrap().signal(), Some(libc::SIGKILL));
+        let writer = writer.expect("the downloader started");
+        let context = backup_recover::Context {
+            engine_state: &state,
+            backup_root: &state,
+            import_root: &imports,
+        };
+        let request = backup_recover::Request::parse(
+            None,
+            true,
+            false,
+            None,
+            ID,
+            "223e4567-e89b-12d3-a456-426614174000",
+        )
+        .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let result = loop {
+            match backup_recover::execute(&context, &request) {
+                Err(backup_recover::Error::LockHeld) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                other => break other.unwrap(),
+            }
+        };
+        assert!(result.closed);
+        fs::write(dir.path().join("resume-downloader"), []).unwrap();
+        let status = format!("/proc/{writer}/stat");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while let Ok(stat) = fs::read_to_string(&status) {
+            if stat
+                .rsplit_once(") ")
+                .is_some_and(|(_, fields)| fields.starts_with("Z "))
+            {
+                break;
+            }
+            assert!(Instant::now() < deadline, "the downloader exited");
+            std::thread::sleep(Duration::from_millis(10));
+        }
         assert_eq!(fs::read_dir(imports).unwrap().count(), 0);
     }
 

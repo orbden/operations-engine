@@ -324,6 +324,49 @@ pub fn run(
     spawn_and_supervise(command, limits, cancellation)
 }
 
+/// Keeps recovery out of the transaction until its direct writer has exited,
+/// even if this process is killed. Only the child inherits the extra lock fd.
+#[cfg(target_os = "linux")]
+pub(crate) fn run_with_transaction_lock(
+    request: &ProcessRequest,
+    lock: std::os::fd::BorrowedFd<'_>,
+    limits: &ProcessLimits,
+    cancellation: &CancellationToken,
+) -> Result<ProcessOutput, ProcessRunError> {
+    use std::{os::fd::AsRawFd, os::unix::process::CommandExt};
+
+    let lock = lock.try_clone_to_owned().map_err(ProcessRunError::Spawn)?;
+    let parent = std::process::id() as libc::pid_t;
+    let mut command = build_command(request);
+    command.stdin(Stdio::null());
+    // SAFETY: the child performs only async-signal-safe syscalls before exec.
+    // The fd belongs to the captured OwnedFd. Clearing CLOEXEC in the child
+    // keeps the flock alive there without exposing it to unrelated children.
+    unsafe {
+        command.pre_exec(move || {
+            if libc::prctl(
+                libc::PR_SET_PDEATHSIG,
+                libc::SIGKILL as libc::c_ulong,
+                0 as libc::c_ulong,
+                0 as libc::c_ulong,
+                0 as libc::c_ulong,
+            ) == -1
+            {
+                return Err(io::Error::last_os_error());
+            }
+            // If the parent died before prctl ran, no signal will arrive.
+            if libc::getppid() != parent {
+                return Err(io::Error::from_raw_os_error(libc::ESRCH));
+            }
+            if libc::fcntl(lock.as_raw_fd(), libc::F_SETFD, 0) == -1 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    spawn_and_supervise(command, limits, cancellation)
+}
+
 /// Like `run`, but the child's stdin is connected directly to `stdin_path`
 /// (a file descriptor handoff to the kernel, not a buffered read through
 /// this process) rather than closed. For feeding a database client an
