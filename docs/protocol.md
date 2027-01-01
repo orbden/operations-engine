@@ -2174,6 +2174,16 @@ name `backup.recoverConfig` for such records. With the `failpoints` feature,
 `WCP_FAILPOINT=backup.activate.afterFiles`, `backup.activate.beforeCrontab` and
 `backup.activate.afterCrontab` kill the activation at those points.
 
+## `site.importArchive`
+
+The Engine validates and extracts the uploaded site archive into a private
+directory on the content filesystem and sets the new tree's ownership before
+replacing the live site. A crash during extraction leaves the live tree in
+place. Publication keeps the previous tree as a snapshot and keeps the pending
+marker until the transaction outcome is saved. `site.recoverContent` can
+discard an interrupted staging tree or restore the original after a failed
+publication. A committed transaction keeps the published tree.
+
 ## `site.inspectBackup`
 
 Reads a backup of a WordPress, Joomla, Drupal or Nextcloud site and says what it
